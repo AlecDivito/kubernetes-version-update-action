@@ -11,6 +11,7 @@ export interface AppConfig {
   version?: string
   description?: string
   releaseFilter?: string
+  imageTagSuffix?: string
   openaiConfig?: {
     baseURL?: string
     model?: string
