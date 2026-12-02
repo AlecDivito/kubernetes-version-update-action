@@ -40,6 +40,9 @@ inputs:
     description: Context about the application for AI analysis.
     required: false
     type: string
+  image_tag_suffix:
+    description: Suffix to preserve on Kubernetes image tags, such as -alpine.
+    required: false
   release_filter:
     description: Optional filter for releases (e.g., a prefix or substring).
     required: false

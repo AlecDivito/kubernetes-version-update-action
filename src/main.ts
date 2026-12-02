@@ -34,6 +34,7 @@ export async function run(): Promise<void> {
       version: core.getInput('version'),
       description: core.getInput('description'),
       releaseFilter: core.getInput('release_filter'),
+      imageTagSuffix: core.getInput('image_tag_suffix'),
       openaiConfig: {
         baseURL: core.getInput('openai_base_url'),
         model: core.getInput('openai_model'),
@@ -55,6 +56,19 @@ export async function run(): Promise<void> {
       versionLag: parseInt(core.getInput('version_lag') || '0'),
       versionLagDepth: (core.getInput('version_lag_depth') || 'minor') as
         'major' | 'minor' | 'patch'
+    }
+
+    if (config.imageTagSuffix && config.type !== 'kubernetes') {
+      throw new Error('image_tag_suffix requires type kubernetes')
+    }
+    const releaseVersion = (tag: string): string => {
+      if (!config.imageTagSuffix) return tag
+      if (!tag.endsWith(config.imageTagSuffix)) {
+        throw new Error(
+          `Image tag ${tag} does not end in ${config.imageTagSuffix}`
+        )
+      }
+      return tag.slice(0, -config.imageTagSuffix.length)
     }
 
     setGlobalDryRun(config.dryRun)
@@ -83,7 +97,7 @@ export async function run(): Promise<void> {
         if (!firstTarget) throw new Error('No targets defined for application')
         currentVerRaw = getYamlValue(firstTarget.file, firstTarget.path) || ''
         if (config.type === 'kubernetes' && currentVerRaw.includes(':')) {
-          currentVerRaw = currentVerRaw.split(':')[1]
+          currentVerRaw = releaseVersion(currentVerRaw.split(':')[1])
         }
       } catch (e: unknown) {
         if (
@@ -249,7 +263,7 @@ export async function run(): Promise<void> {
       for (const target of config.targets) {
         let tCurrentVerRaw = getYamlValue(target.file, target.path) || ''
         if (config.type === 'kubernetes' && tCurrentVerRaw.includes(':')) {
-          tCurrentVerRaw = tCurrentVerRaw.split(':')[1]
+          tCurrentVerRaw = releaseVersion(tCurrentVerRaw.split(':')[1])
         }
 
         const tCurrentVerNormalized = normalizeVersion(tCurrentVerRaw)
@@ -267,7 +281,7 @@ export async function run(): Promise<void> {
           updatesNeeded.push({
             target,
             currentVerRaw: tCurrentVerRaw,
-            targetVersion
+            targetVersion: targetVersion + (config.imageTagSuffix || '')
           })
         }
       }

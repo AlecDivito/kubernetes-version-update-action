@@ -48403,6 +48403,7 @@ async function run() {
             version: getInput('version'),
             description: getInput('description'),
             releaseFilter: getInput('release_filter'),
+            imageTagSuffix: getInput('image_tag_suffix'),
             openaiConfig: {
                 baseURL: getInput('openai_base_url'),
                 model: getInput('openai_model'),
@@ -48420,6 +48421,17 @@ async function run() {
             includePrereleases: getInput('include_prereleases') === 'true',
             versionLag: parseInt(getInput('version_lag') || '0'),
             versionLagDepth: (getInput('version_lag_depth') || 'minor')
+        };
+        if (config.imageTagSuffix && config.type !== 'kubernetes') {
+            throw new Error('image_tag_suffix requires type kubernetes');
+        }
+        const releaseVersion = (tag) => {
+            if (!config.imageTagSuffix)
+                return tag;
+            if (!tag.endsWith(config.imageTagSuffix)) {
+                throw new Error(`Image tag ${tag} does not end in ${config.imageTagSuffix}`);
+            }
+            return tag.slice(0, -config.imageTagSuffix.length);
         };
         setGlobalDryRun(config.dryRun);
         const [owner, repoName] = config.repo.includes('/')
@@ -48443,7 +48455,7 @@ async function run() {
                     throw new Error('No targets defined for application');
                 currentVerRaw = getYamlValue(firstTarget.file, firstTarget.path) || '';
                 if (config.type === 'kubernetes' && currentVerRaw.includes(':')) {
-                    currentVerRaw = currentVerRaw.split(':')[1];
+                    currentVerRaw = releaseVersion(currentVerRaw.split(':')[1]);
                 }
             }
             catch (e) {
@@ -48557,7 +48569,7 @@ async function run() {
             for (const target of config.targets) {
                 let tCurrentVerRaw = getYamlValue(target.file, target.path) || '';
                 if (config.type === 'kubernetes' && tCurrentVerRaw.includes(':')) {
-                    tCurrentVerRaw = tCurrentVerRaw.split(':')[1];
+                    tCurrentVerRaw = releaseVersion(tCurrentVerRaw.split(':')[1]);
                 }
                 const tCurrentVerNormalized = normalizeVersion(tCurrentVerRaw);
                 if (latestVerNormalized &&
@@ -48570,7 +48582,7 @@ async function run() {
                     updatesNeeded.push({
                         target,
                         currentVerRaw: tCurrentVerRaw,
-                        targetVersion
+                        targetVersion: targetVersion + (config.imageTagSuffix || '')
                     });
                 }
             }

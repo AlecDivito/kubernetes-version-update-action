@@ -116,6 +116,42 @@ describe('End-to-End Version Update Action', () => {
     }
   })
 
+  it('preserves an image variant while selecting stable GitHub releases', async () => {
+    const originalInput = mockCore.getInput.getMockImplementation()!
+    ;(mockCore.getInput as jest.Mock).mockImplementation((name: unknown) =>
+      name === 'image_tag_suffix' ? '-alpine' : originalInput(name)
+    )
+    fs.writeFileSync(
+      testManifestPath,
+      'spec:\n  template:\n    spec:\n      containers:\n      - image: ghcr.io/regclient/regctl:v0.11.6-alpine'
+    )
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const octokit = mockGithub.getOctokit('fake-token') as any
+    octokit.rest.repos.listReleases.mockResolvedValue({
+      data: [
+        {
+          tag_name: 'v0.12.0-rc.1',
+          html_url: 'http://example.com/rc',
+          published_at: '2024-01-01'
+        },
+        {
+          tag_name: 'v0.11.7',
+          html_url: 'http://example.com/stable',
+          published_at: '2024-01-01'
+        },
+        {
+          tag_name: 'v0.11.6',
+          html_url: 'http://example.com/old',
+          published_at: '2023-01-01'
+        }
+      ]
+    })
+    await run()
+    expect(fs.readFileSync(testManifestPath, 'utf8')).toContain(
+      'ghcr.io/regclient/regctl:v0.11.7-alpine'
+    )
+  })
+
   it('successfully updates a version and creates a PR', async () => {
     // Mock GitHub Releases
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
