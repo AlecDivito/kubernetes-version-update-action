@@ -71,6 +71,11 @@ describe('utils', () => {
   })
 
   describe('compareVersions', () => {
+    it('orders four-component image versions numerically', () => {
+      expect(compareVersions('7.6.0.10', '7.6.0.2')).toBe(1)
+      expect(compareVersions('7.6.0.1', '7.6.0.2')).toBe(-1)
+    })
+
     it('should identify the highest semantic version from a list of releases', () => {
       const releases = [
         { tag_name: 'v3.0.24' },

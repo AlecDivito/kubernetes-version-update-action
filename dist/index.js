@@ -57727,7 +57727,7 @@ async function fetchGhcrReleases(repo, suffix, major) {
             if (!tag.endsWith(suffix))
                 continue;
             const version = suffix ? tag.slice(0, -suffix.length) : tag;
-            if (!/^\d+\.\d+(?:\.\d+)?$/.test(version))
+            if (!/^\d+\.\d+(?:\.\d+){0,2}$/.test(version))
                 continue;
             if (major && version.split('.')[0] !== major)
                 continue;
@@ -57748,6 +57748,37 @@ async function fetchGhcrReleases(repo, suffix, major) {
     if (!releases.length)
         throw new Error('No GHCR tags match the configured variant');
     return releases;
+}
+/** Resolve a GHCR tag to the immutable manifest (or manifest-list) digest. */
+async function fetchGhcrDigest(repo, tag) {
+    if (!/^[a-z0-9._-]+(?:\/[a-z0-9._-]+)+$/.test(repo) ||
+        !/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(tag)) {
+        throw new Error('Invalid GHCR repository or tag');
+    }
+    const params = new URLSearchParams({
+        service: 'ghcr.io',
+        scope: `repository:${repo}:pull`
+    });
+    const auth = await fetch(`https://ghcr.io/token?${params}`);
+    if (!auth.ok)
+        throw new Error(`GHCR token request failed: ${auth.status}`);
+    const { token } = (await auth.json());
+    if (!token)
+        throw new Error('GHCR returned no token');
+    const response = await fetch(`https://ghcr.io/v2/${repo}/manifests/${tag}`, {
+        method: 'HEAD',
+        redirect: 'error',
+        headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
+        }
+    });
+    if (!response.ok)
+        throw new Error(`GHCR manifest request failed: ${response.status}`);
+    const digest = response.headers.get('docker-content-digest');
+    if (!digest || !/^sha256:[a-f0-9]{64}$/.test(digest))
+        throw new Error('GHCR returned an invalid manifest digest');
+    return digest;
 }
 
 /*! js-yaml 5.4.2 https://github.com/nodeca/js-yaml @license MIT */
@@ -60756,7 +60787,7 @@ async function run() {
                     throw new Error('No targets defined for application');
                 currentVerRaw = getYamlValue(firstTarget.file, firstTarget.path) || '';
                 if (config.type === 'kubernetes' && currentVerRaw.includes(':')) {
-                    currentVerRaw = releaseVersion(currentVerRaw.split(':')[1]);
+                    currentVerRaw = releaseVersion(currentVerRaw.split('@')[0].split(':').pop());
                 }
             }
             catch (e) {
@@ -60873,10 +60904,12 @@ async function run() {
             }
         }
         else {
+            let ghcrDigest;
             for (const target of config.targets) {
-                let tCurrentVerRaw = getYamlValue(target.file, target.path) || '';
+                const imageValue = getYamlValue(target.file, target.path) || '';
+                let tCurrentVerRaw = imageValue;
                 if (config.type === 'kubernetes' && tCurrentVerRaw.includes(':')) {
-                    tCurrentVerRaw = releaseVersion(tCurrentVerRaw.split(':')[1]);
+                    tCurrentVerRaw = releaseVersion(tCurrentVerRaw.split('@')[0].split(':').pop());
                 }
                 const tCurrentVerNormalized = normalizeVersion(tCurrentVerRaw);
                 if (latestVerNormalized &&
@@ -60886,10 +60919,19 @@ async function run() {
                         !latestVerNormalized.startsWith('v')
                         ? `v${latestVerNormalized}`
                         : latestVerNormalized;
+                    let imageTag = targetVersion + (config.imageTagSuffix || '');
+                    if (imageValue.includes('@')) {
+                        if (config.source !== 'ghcr' ||
+                            !imageValue.startsWith(`ghcr.io/${config.repo}:`)) {
+                            throw new Error('Digest-pinned images require a matching GHCR source');
+                        }
+                        ghcrDigest ??= await fetchGhcrDigest(config.repo, imageTag);
+                        imageTag += `@${ghcrDigest}`;
+                    }
                     updatesNeeded.push({
                         target,
                         currentVerRaw: tCurrentVerRaw,
-                        targetVersion: targetVersion + (config.imageTagSuffix || '')
+                        targetVersion: imageTag
                     });
                 }
             }

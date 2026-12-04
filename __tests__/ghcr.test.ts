@@ -1,5 +1,5 @@
 import { jest } from '@jest/globals'
-import { fetchGhcrReleases } from '../src/ghcr.js'
+import { fetchGhcrDigest, fetchGhcrReleases } from '../src/ghcr.js'
 
 describe('GHCR releases', () => {
   afterEach(() => jest.restoreAllMocks())
@@ -55,5 +55,52 @@ describe('GHCR releases', () => {
     await expect(
       fetchGhcrReleases('cloudnative-pg/postgresql', '-system-trixie', '18')
     ).rejects.toThrow('Unexpected GHCR pagination host')
+  })
+  it('selects four-part tags without accepting unrelated tags', async () => {
+    jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ token: 'test-token' }))
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            tags: ['7.6.0.1', '7.6.0.2', '7.6.0.2.1', '7.6.0.2-beta']
+          })
+        )
+      )
+    const result = await fetchGhcrReleases('cybozu/squid', '', '')
+    expect(result.map((r) => r.tag_name)).toEqual(['7.6.0.1', '7.6.0.2'])
+  })
+
+  it('resolves and validates a pinned manifest digest', async () => {
+    const digest = `sha256:${'a'.repeat(64)}`
+    const fetchMock = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ token: 'test-token' }))
+      )
+      .mockResolvedValueOnce(
+        new Response(null, { headers: { 'docker-content-digest': digest } })
+      )
+    await expect(fetchGhcrDigest('cybozu/squid', '7.6.0.2')).resolves.toBe(
+      digest
+    )
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      expect.stringContaining('/manifests/7.6.0.2'),
+      expect.objectContaining({ method: 'HEAD', redirect: 'error' })
+    )
+  })
+
+  it('fails closed if GHCR does not return a valid digest', async () => {
+    jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ token: 'test-token' }))
+      )
+      .mockResolvedValueOnce(new Response(null))
+    await expect(fetchGhcrDigest('cybozu/squid', '7.6.0.2')).rejects.toThrow(
+      'invalid manifest digest'
+    )
   })
 })
