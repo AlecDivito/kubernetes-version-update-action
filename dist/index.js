@@ -57691,6 +57691,65 @@ Respond ONLY in JSON format:
     }
 }
 
+/** List published public GHCR image tags, keeping only the requested variant. */
+async function fetchGhcrReleases(repo, suffix, major) {
+    if (!/^[a-z0-9._-]+(?:\/[a-z0-9._-]+)+$/.test(repo)) {
+        throw new Error('Invalid GHCR repository');
+    }
+    if (major && !/^\d+$/.test(major)) {
+        throw new Error('version_major must be numeric');
+    }
+    const params = new URLSearchParams({
+        service: 'ghcr.io',
+        scope: `repository:${repo}:pull`
+    });
+    const auth = await fetch(`https://ghcr.io/token?${params}`);
+    if (!auth.ok)
+        throw new Error(`GHCR token request failed: ${auth.status}`);
+    const { token } = (await auth.json());
+    if (!token)
+        throw new Error('GHCR returned no token');
+    let url = `https://ghcr.io/v2/${repo}/tags/list?n=1000`;
+    const seen = new Set();
+    const releases = [];
+    while (url) {
+        if (seen.has(url) || seen.size >= 100) {
+            throw new Error('GHCR pagination loop or page limit exceeded');
+        }
+        seen.add(url);
+        const response = await fetch(url, {
+            headers: { Authorization: `Bearer ${token}` }
+        });
+        if (!response.ok)
+            throw new Error(`GHCR tags request failed: ${response.status}`);
+        const data = (await response.json());
+        for (const tag of data.tags || []) {
+            if (!tag.endsWith(suffix))
+                continue;
+            const version = suffix ? tag.slice(0, -suffix.length) : tag;
+            if (!/^\d+\.\d+(?:\.\d+)?$/.test(version))
+                continue;
+            if (major && version.split('.')[0] !== major)
+                continue;
+            releases.push({
+                tag_name: version,
+                html_url: `https://github.com/${repo.split('/')[0]}/packages/container/${repo.split('/').slice(1).join('%2F')}`,
+                published_at: ''
+            });
+        }
+        const next = response.headers
+            .get('link')
+            ?.match(/<([^>]+)>\s*;\s*rel="?next"?/i);
+        url = next ? new URL(next[1], url).toString() : '';
+        if (url && new URL(url).origin !== 'https://ghcr.io') {
+            throw new Error('Unexpected GHCR pagination host');
+        }
+    }
+    if (!releases.length)
+        throw new Error('No GHCR tags match the configured variant');
+    return releases;
+}
+
 /*! js-yaml 5.4.2 https://github.com/nodeca/js-yaml @license MIT */
 //#region src/tag.ts
 /**
@@ -60642,6 +60701,7 @@ async function run() {
             description: getInput('description'),
             releaseFilter: getInput('release_filter'),
             imageTagSuffix: getInput('image_tag_suffix'),
+            versionMajor: getInput('version_major'),
             openaiConfig: {
                 baseURL: getInput('openai_base_url'),
                 model: getInput('openai_model'),
@@ -60662,6 +60722,9 @@ async function run() {
         };
         if (config.imageTagSuffix && config.type !== 'kubernetes') {
             throw new Error('image_tag_suffix requires type kubernetes');
+        }
+        if (config.source === 'ghcr' && config.type !== 'kubernetes') {
+            throw new Error('GHCR source requires type kubernetes');
         }
         const releaseVersion = (tag) => {
             if (!config.imageTagSuffix)
@@ -60745,7 +60808,10 @@ async function run() {
         else {
             if (!owner || !repoName)
                 throw new Error(`Invalid repo format for GitHub source: ${config.repo}`);
-            releases = await ghService.fetchAllReleases(owner, repoName, currentVerRaw, config.maxReleases);
+            releases =
+                config.source === 'ghcr'
+                    ? await fetchGhcrReleases(config.repo, config.imageTagSuffix || '', config.versionMajor || '')
+                    : await ghService.fetchAllReleases(owner, repoName, currentVerRaw, config.maxReleases);
             // Sort releases semantically to ensure the truly "latest" version is first
             releases.sort((a, b) => compareVersions(b.tag_name, a.tag_name));
             // Filter out prereleases unless configured otherwise or current is a prerelease
@@ -60753,6 +60819,9 @@ async function run() {
             const currentIsPrerelease = isPrerelease(currentVerRaw);
             if (!config.includePrereleases && !currentIsPrerelease) {
                 releases = releases.filter((r) => !isPrerelease(r.tag_name));
+            }
+            if (config.source === 'ghcr') {
+                releases = releases.filter((r) => compareVersions(r.tag_name, currentVerRaw) >= 0);
             }
             // Apply version lag if configured
             if (config.versionLag > 0) {
