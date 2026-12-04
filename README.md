@@ -19,7 +19,7 @@ Requires `contents: write` and `pull-requests: write` on `GITHUB_TOKEN` unless
 | `github_token`           | GitHub token for API requests and Git operations.                             | Yes      | `${{ github.token }}`                          |
 | `repo`                   | Upstream repository or image name (e.g. `owner/repo`).                        | Yes      | -                                              |
 | `type`                   | `kubernetes` (image tag), `helm` (chart revision), or `manual` (config only). | Yes      | `kubernetes`                                   |
-| `source`                 | Version source: `github` or `dockerhub`.                                      | No       | `github`                                       |
+| `source`                 | Version source: `github`, `dockerhub`, or public `ghcr`.                      | No       | `github`                                       |
 | `targets`                | JSON array of `{ "file", "path" }` to update (not used for `manual`).         | No       | -                                              |
 | `version`                | Current version (required for `manual`).                                      | No       | -                                              |
 | `description`            | Upgrade context for AI analysis and manual PR bodies.                         | No       | -                                              |
@@ -36,6 +36,13 @@ Requires `contents: write` and `pull-requests: write` on `GITHUB_TOKEN` unless
 | `dry_run`                | Log only; skip Git operations and PR creation.                                | No       | `false`                                        |
 | `git_user_name`          | Git commit author name.                                                       | No       | `github-actions[bot]`                          |
 | `git_user_email`         | Git commit author email.                                                      | No       | `github-actions[bot]@users.noreply.github.com` |
+
+For a public GHCR image, set `source: ghcr` and `repo` to the image path, such
+as `cloudnative-pg/postgresql`. Set `image_tag_suffix` to `-system-trixie` to
+select that variant and preserve it in the resulting image tag. Set
+`version_major` to `18` to restrict selection to that major version. GHCR
+selection uses published numeric image tags, not GitHub Releases; private
+registries and mutable tags are not supported.
 
 ## How I use it
 

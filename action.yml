@@ -23,7 +23,7 @@ inputs:
     required: true
     default: kubernetes
   source:
-    description: Source of version information (github or dockerhub).
+    description: Source of version information (github, dockerhub, or ghcr).
     required: true
     default: github
   targets:
@@ -42,6 +42,9 @@ inputs:
     type: string
   image_tag_suffix:
     description: Suffix to preserve on Kubernetes image tags, such as -alpine.
+    required: false
+  version_major:
+    description: Restrict GHCR updates to this numeric major version.
     required: false
   release_filter:
     description: Optional filter for releases (e.g., a prefix or substring).

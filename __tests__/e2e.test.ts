@@ -152,6 +152,47 @@ describe('End-to-End Version Update Action', () => {
     )
   })
 
+  it('updates a GHCR image using its published variant and major', async () => {
+    const originalInput = mockCore.getInput.getMockImplementation()!
+    ;(mockCore.getInput as jest.Mock).mockImplementation((name: unknown) => {
+      if (name === 'source') return 'ghcr'
+      if (name === 'repo') return 'cloudnative-pg/postgresql'
+      if (name === 'image_tag_suffix') return '-system-trixie'
+      if (name === 'version_major') return '18'
+      if (name === 'openai_api_key') return ''
+      return originalInput(name)
+    })
+    fs.writeFileSync(
+      testManifestPath,
+      'spec:\n  template:\n    spec:\n      containers:\n      - image: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie'
+    )
+    const fetchMock = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ token: 'test-token' }))
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            tags: [
+              '18.8-system-trixie',
+              '19.0-system-trixie',
+              '18.9-minimal-trixie'
+            ]
+          })
+        )
+      )
+    try {
+      await run()
+      expect(mockCore.setFailed).not.toHaveBeenCalled()
+      expect(fs.readFileSync(testManifestPath, 'utf8')).toContain(
+        'ghcr.io/cloudnative-pg/postgresql:18.8-system-trixie'
+      )
+    } finally {
+      fetchMock.mockRestore()
+    }
+  })
+
   it('successfully updates a version and creates a PR', async () => {
     // Mock GitHub Releases
     // eslint-disable-next-line @typescript-eslint/no-explicit-any

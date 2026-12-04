@@ -3,6 +3,7 @@ import * as exec from '@actions/exec'
 import fs from 'fs'
 import { AppConfig, Release, Target } from './types.js'
 import { GitHubService, DockerHubService, OpenAIService } from './services.js'
+import { fetchGhcrReleases } from './ghcr.js'
 import {
   getYamlValue,
   setYamlValue,
@@ -29,12 +30,13 @@ export async function run(): Promise<void> {
     const config: AppConfig = {
       repo: core.getInput('repo', { required: true }),
       type: core.getInput('type') as 'kubernetes' | 'helm' | 'manual',
-      source: core.getInput('source') as 'github' | 'dockerhub',
+      source: core.getInput('source') as 'github' | 'dockerhub' | 'ghcr',
       targets: targetsInput ? JSON.parse(targetsInput) : [],
       version: core.getInput('version'),
       description: core.getInput('description'),
       releaseFilter: core.getInput('release_filter'),
       imageTagSuffix: core.getInput('image_tag_suffix'),
+      versionMajor: core.getInput('version_major'),
       openaiConfig: {
         baseURL: core.getInput('openai_base_url'),
         model: core.getInput('openai_model'),
@@ -60,6 +62,9 @@ export async function run(): Promise<void> {
 
     if (config.imageTagSuffix && config.type !== 'kubernetes') {
       throw new Error('image_tag_suffix requires type kubernetes')
+    }
+    if (config.source === 'ghcr' && config.type !== 'kubernetes') {
+      throw new Error('GHCR source requires type kubernetes')
     }
     const releaseVersion = (tag: string): string => {
       if (!config.imageTagSuffix) return tag
@@ -169,12 +174,19 @@ export async function run(): Promise<void> {
       if (!owner || !repoName)
         throw new Error(`Invalid repo format for GitHub source: ${config.repo}`)
 
-      releases = await ghService.fetchAllReleases(
-        owner,
-        repoName,
-        currentVerRaw,
-        config.maxReleases
-      )
+      releases =
+        config.source === 'ghcr'
+          ? await fetchGhcrReleases(
+              config.repo,
+              config.imageTagSuffix || '',
+              config.versionMajor || ''
+            )
+          : await ghService.fetchAllReleases(
+              owner,
+              repoName,
+              currentVerRaw,
+              config.maxReleases
+            )
 
       // Sort releases semantically to ensure the truly "latest" version is first
       releases.sort((a, b) => compareVersions(b.tag_name, a.tag_name))
@@ -184,6 +196,11 @@ export async function run(): Promise<void> {
       const currentIsPrerelease = isPrerelease(currentVerRaw)
       if (!config.includePrereleases && !currentIsPrerelease) {
         releases = releases.filter((r) => !isPrerelease(r.tag_name))
+      }
+      if (config.source === 'ghcr') {
+        releases = releases.filter(
+          (r) => compareVersions(r.tag_name, currentVerRaw) >= 0
+        )
       }
 
       // Apply version lag if configured
