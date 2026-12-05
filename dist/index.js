@@ -57156,10 +57156,6 @@ function applyVersionLag(releases, versionLag, depth = 'minor') {
         const targetGroup = groups[versionLag];
         return releases.filter((r) => {
             const norm = normalizeVersion(r.tag_name);
-            // For patch depth, we need exact match since the group is the full version
-            if (depth === 'patch') {
-                return norm === targetGroup;
-            }
             return norm.startsWith(`${targetGroup}.`) || norm === targetGroup;
         });
     }
