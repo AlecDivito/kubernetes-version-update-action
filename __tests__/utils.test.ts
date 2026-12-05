@@ -63,6 +63,17 @@ describe('utils', () => {
       expect(filtered).toHaveLength(1)
     })
 
+    it('keeps four-component image builds in the selected patch group', () => {
+      const versions = ['7.7.0.1', '7.6.0.2', '7.6.0.1'].map((tag_name) => ({
+        tag_name,
+        html_url: '',
+        published_at: ''
+      }))
+      expect(
+        applyVersionLag(versions, 1, 'patch').map((r) => r.tag_name)
+      ).toEqual(['7.6.0.2', '7.6.0.1'])
+    })
+
     it('should return original list if not enough groups exist', () => {
       const filtered = applyVersionLag(releases, 5)
       expect(filtered).toHaveLength(releases.length)
@@ -71,6 +82,11 @@ describe('utils', () => {
   })
 
   describe('compareVersions', () => {
+    it('orders four-component image versions numerically', () => {
+      expect(compareVersions('7.6.0.10', '7.6.0.2')).toBe(1)
+      expect(compareVersions('7.6.0.1', '7.6.0.2')).toBe(-1)
+    })
+
     it('should identify the highest semantic version from a list of releases', () => {
       const releases = [
         { tag_name: 'v3.0.24' },

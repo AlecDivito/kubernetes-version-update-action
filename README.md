@@ -41,8 +41,12 @@ For a public GHCR image, set `source: ghcr` and `repo` to the image path, such
 as `cloudnative-pg/postgresql`. Set `image_tag_suffix` to `-system-trixie` to
 select that variant and preserve it in the resulting image tag. Set
 `version_major` to `18` to restrict selection to that major version. GHCR
-selection uses published numeric image tags, not GitHub Releases; private
-registries and mutable tags are not supported.
+selection uses published numeric image tags of two to four components, not
+GitHub Releases; private registries and mutable tags are not supported. For a
+digest-pinned GHCR image matching `repo`, the updater resolves the new tag's
+manifest digest and updates the tag and digest together. Manifest-list digests
+preserve multi-platform image selection. Non-GHCR digest-pinned images are not
+automatically updated.
 
 ## How I use it
 

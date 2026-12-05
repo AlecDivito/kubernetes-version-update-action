@@ -193,6 +193,60 @@ describe('End-to-End Version Update Action', () => {
     }
   })
 
+  it('updates both pinned Squid images with the new four-part tag and digest', async () => {
+    const originalInput = mockCore.getInput.getMockImplementation()!
+    ;(mockCore.getInput as jest.Mock).mockImplementation((name: unknown) => {
+      if (name === 'source') return 'ghcr'
+      if (name === 'repo') return 'cybozu/squid'
+      if (name === 'openai_api_key') return ''
+      if (name === 'targets')
+        return JSON.stringify([
+          {
+            file: testManifestPath,
+            path: 'spec.template.spec.initContainers.0.image'
+          },
+          {
+            file: testManifestPath,
+            path: 'spec.template.spec.containers.0.image'
+          }
+        ])
+      return originalInput(name)
+    })
+    const oldDigest = 'a'.repeat(64)
+    const newDigest = 'b'.repeat(64)
+    fs.writeFileSync(
+      testManifestPath,
+      `spec:\n  template:\n    spec:\n      initContainers:\n        - name: init\n          image: ghcr.io/cybozu/squid:7.6.0.1@sha256:${oldDigest}\n      containers:\n        - name: squid\n          image: ghcr.io/cybozu/squid:7.6.0.1@sha256:${oldDigest}\n`
+    )
+    const fetchMock = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ token: 'test-token' }))
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ tags: ['7.6.0.1', '7.6.0.2'] }))
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ token: 'test-token' }))
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          headers: { 'docker-content-digest': `sha256:${newDigest}` }
+        })
+      )
+    try {
+      await run()
+      expect(mockCore.setFailed).not.toHaveBeenCalled()
+      const updated = fs.readFileSync(testManifestPath, 'utf8')
+      expect(
+        updated.match(new RegExp(`7.6.0.2@sha256:${newDigest}`, 'g'))
+      ).toHaveLength(2)
+      expect(updated).not.toContain(oldDigest)
+    } finally {
+      fetchMock.mockRestore()
+    }
+  })
+
   it('successfully updates a version and creates a PR', async () => {
     // Mock GitHub Releases
     // eslint-disable-next-line @typescript-eslint/no-explicit-any

@@ -3,7 +3,7 @@ import * as exec from '@actions/exec'
 import fs from 'fs'
 import { AppConfig, Release, Target } from './types.js'
 import { GitHubService, DockerHubService, OpenAIService } from './services.js'
-import { fetchGhcrReleases } from './ghcr.js'
+import { fetchGhcrDigest, fetchGhcrReleases } from './ghcr.js'
 import {
   getYamlValue,
   setYamlValue,
@@ -102,7 +102,9 @@ export async function run(): Promise<void> {
         if (!firstTarget) throw new Error('No targets defined for application')
         currentVerRaw = getYamlValue(firstTarget.file, firstTarget.path) || ''
         if (config.type === 'kubernetes' && currentVerRaw.includes(':')) {
-          currentVerRaw = releaseVersion(currentVerRaw.split(':')[1])
+          currentVerRaw = releaseVersion(
+            currentVerRaw.split('@')[0].split(':').pop()!
+          )
         }
       } catch (e: unknown) {
         if (
@@ -277,10 +279,14 @@ export async function run(): Promise<void> {
         })
       }
     } else {
+      let ghcrDigest: string | undefined
       for (const target of config.targets) {
-        let tCurrentVerRaw = getYamlValue(target.file, target.path) || ''
+        const imageValue = getYamlValue(target.file, target.path) || ''
+        let tCurrentVerRaw = imageValue
         if (config.type === 'kubernetes' && tCurrentVerRaw.includes(':')) {
-          tCurrentVerRaw = releaseVersion(tCurrentVerRaw.split(':')[1])
+          tCurrentVerRaw = releaseVersion(
+            tCurrentVerRaw.split('@')[0].split(':').pop()!
+          )
         }
 
         const tCurrentVerNormalized = normalizeVersion(tCurrentVerRaw)
@@ -295,10 +301,23 @@ export async function run(): Promise<void> {
               ? `v${latestVerNormalized}`
               : latestVerNormalized
 
+          let imageTag = targetVersion + (config.imageTagSuffix || '')
+          if (imageValue.includes('@')) {
+            if (
+              config.source !== 'ghcr' ||
+              !imageValue.startsWith(`ghcr.io/${config.repo}:`)
+            ) {
+              throw new Error(
+                'Digest-pinned images require a matching GHCR source'
+              )
+            }
+            ghcrDigest ??= await fetchGhcrDigest(config.repo, imageTag)
+            imageTag += `@${ghcrDigest}`
+          }
           updatesNeeded.push({
             target,
             currentVerRaw: tCurrentVerRaw,
-            targetVersion: targetVersion + (config.imageTagSuffix || '')
+            targetVersion: imageTag
           })
         }
       }
