@@ -60360,41 +60360,9 @@ function loadDocuments(input, options = {}) {
 		source
 	});
 }
-/**
-* Parses `string` as a single YAML document. Throws {@link YAMLException} on
-* error. This function does not understand multi-document or empty sources; it
-* throws an exception on those.
-*
-* > [!NOTE]
-* > 1. When processing untrusted input, see the
-* >    [security considerations](../docs/safety.md).
-* > 2. All exceptions MUST be caught, not just {@link YAMLException}.
-* > 3. The default {@link CORE_SCHEMA} comes without the `!!merge` tag. You can
-* >    easily enable it if needed.
-* > 4. The default {@link mapTag} is `{}`-object based, with known limitations
-* >    (see description). For full compatibility use {@link realMapTag}
-* >    instead (it uses native JS `Map`).
-*
-* @example
-* Enable {@link mergeTag} and {@link realMapTag}:
-*
-* ```javascript
-* import { load, CORE_SCHEMA, mergeTag, realMapTag } from 'js-yaml'
-*
-* try {
-*   load(data, { schema: CORE_SCHEMA.withTags(mergeTag, realMapTag) })
-* } catch (e) {
-*   console.error(e)
-* }
-* ```
-*
-* @category Main
-*/
-function load(input, options) {
+function loadAll(input, iteratorOrOptions, options) {
 	const documents = loadDocuments(input, options);
-	if (documents.length === 0) throw new YAMLException("expected a document, but the input is empty");
-	if (documents.length === 1) return documents[0];
-	throw new YAMLException("expected a single document in the stream, but found more");
+	return documents;
 }
 //#endregion
 //#region src/ast/styler_defaults.ts
@@ -60488,14 +60456,21 @@ function findLineIndexForYamlPath(content, path) {
         if (/^\d+$/.test(segment)) {
             const targetIndex = parseInt(segment, 10);
             let listIndex = 0;
+            let itemIndent;
             for (let i = startLine; i < lines.length; i++) {
                 const line = lines[i];
                 if (!line.trim())
                     continue;
                 const indent = getLineIndent(line);
-                if (indent <= parentIndent && listIndex > 0)
+                if (listIndex > 0 &&
+                    (indent < parentIndent ||
+                        (indent === parentIndent && !line.match(/^\s*-\s+/))))
                     break;
                 if (!line.match(/^\s*-\s+/))
+                    continue;
+                if (itemIndent === undefined)
+                    itemIndent = indent;
+                if (indent !== itemIndent)
                     continue;
                 if (listIndex === targetIndex) {
                     if (segIndex + 1 >= segments.length)
@@ -60557,20 +60532,19 @@ function getYamlValue(file, path) {
     }
     const content = fs__default.readFileSync(file, 'utf8');
     try {
-        const data = load(content);
-        const value = path.split('.').reduce((o, k) => {
+        const values = loadAll(content)
+            .map((data) => path.split('.').reduce((o, k) => {
             if (o && typeof o === 'object' && k in o)
                 return o[k];
-            if (Array.isArray(o) && /^\d+$/.test(k))
-                return o[parseInt(k)];
             return undefined;
-        }, data);
-        return value !== undefined ? String(value) : null;
+        }, data))
+            .filter((value) => value !== undefined);
+        if (values.length > 1)
+            throw new Error(`Ambiguous YAML path: ${path}`);
+        return values.length ? String(values[0]) : null;
     }
     catch {
-        const targetKey = path.split('.').pop();
-        const match = content.match(new RegExp(`^\\s*${targetKey}:\\s*["']?([^#\\n"']+)`, 'm'));
-        return match ? match[1].trim() : null;
+        throw new Error(`Could not read YAML path ${path} in ${file}`);
     }
 }
 function setYamlValue(file, path, newValue, type, dryRun) {
@@ -60753,13 +60727,13 @@ async function run() {
         if (config.source === 'ghcr' && config.type !== 'kubernetes') {
             throw new Error('GHCR source requires type kubernetes');
         }
-        const releaseVersion = (tag) => {
-            if (!config.imageTagSuffix)
+        const releaseVersion = (tag, suffix = config.imageTagSuffix) => {
+            if (!suffix)
                 return tag;
-            if (!tag.endsWith(config.imageTagSuffix)) {
-                throw new Error(`Image tag ${tag} does not end in ${config.imageTagSuffix}`);
+            if (!tag.endsWith(suffix)) {
+                throw new Error(`Image tag ${tag} does not end in ${suffix}`);
             }
-            return tag.slice(0, -config.imageTagSuffix.length);
+            return tag.slice(0, -suffix.length);
         };
         setGlobalDryRun(config.dryRun);
         const [owner, repoName] = config.repo.includes('/')
@@ -60783,7 +60757,7 @@ async function run() {
                     throw new Error('No targets defined for application');
                 currentVerRaw = getYamlValue(firstTarget.file, firstTarget.path) || '';
                 if (config.type === 'kubernetes' && currentVerRaw.includes(':')) {
-                    currentVerRaw = releaseVersion(currentVerRaw.split('@')[0].split(':').pop());
+                    currentVerRaw = releaseVersion(currentVerRaw.split('@')[0].split(':').pop(), firstTarget.imageTagSuffix ?? config.imageTagSuffix);
                 }
             }
             catch (e) {
@@ -60905,7 +60879,7 @@ async function run() {
                 const imageValue = getYamlValue(target.file, target.path) || '';
                 let tCurrentVerRaw = imageValue;
                 if (config.type === 'kubernetes' && tCurrentVerRaw.includes(':')) {
-                    tCurrentVerRaw = releaseVersion(tCurrentVerRaw.split('@')[0].split(':').pop());
+                    tCurrentVerRaw = releaseVersion(tCurrentVerRaw.split('@')[0].split(':').pop(), target.imageTagSuffix ?? config.imageTagSuffix);
                 }
                 const tCurrentVerNormalized = normalizeVersion(tCurrentVerRaw);
                 if (latestVerNormalized &&
@@ -60915,7 +60889,8 @@ async function run() {
                         !latestVerNormalized.startsWith('v')
                         ? `v${latestVerNormalized}`
                         : latestVerNormalized;
-                    let imageTag = targetVersion + (config.imageTagSuffix || '');
+                    let imageTag = targetVersion +
+                        (target.imageTagSuffix ?? config.imageTagSuffix ?? '');
                     if (imageValue.includes('@')) {
                         if (config.source !== 'ghcr' ||
                             !imageValue.startsWith(`ghcr.io/${config.repo}:`)) {

@@ -20,7 +20,7 @@ Requires `contents: write` and `pull-requests: write` on `GITHUB_TOKEN` unless
 | `repo`                   | Upstream repository or image name (e.g. `owner/repo`).                        | Yes      | -                                              |
 | `type`                   | `kubernetes` (image tag), `helm` (chart revision), or `manual` (config only). | Yes      | `kubernetes`                                   |
 | `source`                 | Version source: `github`, `dockerhub`, or public `ghcr`.                      | No       | `github`                                       |
-| `targets`                | JSON array of `{ "file", "path" }` to update (not used for `manual`).         | No       | -                                              |
+| `targets`                | JSON array of `{ "file", "path" }` to update (not used for `manual`). Each Kubernetes target may set `imageTagSuffix` to preserve its own image variant. | No | - |
 | `version`                | Current version (required for `manual`).                                      | No       | -                                              |
 | `description`            | Upgrade context for AI analysis and manual PR bodies.                         | No       | -                                              |
 | `release_filter`         | Substring filter when a repository publishes many releases.                   | No       | -                                              |

@@ -26,15 +26,23 @@ export function findLineIndexForYamlPath(
     if (/^\d+$/.test(segment)) {
       const targetIndex = parseInt(segment, 10)
       let listIndex = 0
+      let itemIndent: number | undefined
 
       for (let i = startLine; i < lines.length; i++) {
         const line = lines[i]
         if (!line.trim()) continue
 
         const indent = getLineIndent(line)
-        if (indent <= parentIndent && listIndex > 0) break
+        if (
+          listIndex > 0 &&
+          (indent < parentIndent ||
+            (indent === parentIndent && !line.match(/^\s*-\s+/)))
+        )
+          break
 
         if (!line.match(/^\s*-\s+/)) continue
+        if (itemIndent === undefined) itemIndent = indent
+        if (indent !== itemIndent) continue
 
         if (listIndex === targetIndex) {
           if (segIndex + 1 >= segments.length) return i
@@ -109,19 +117,20 @@ export function getYamlValue(file: string, path: string): string | null {
   }
   const content = fs.readFileSync(file, 'utf8')
   try {
-    const data = yaml.load(content) as unknown
-    const value = path.split('.').reduce((o: unknown, k: string): unknown => {
-      if (o && typeof o === 'object' && k in o) return o[k as keyof typeof o]
-      if (Array.isArray(o) && /^\d+$/.test(k)) return o[parseInt(k)]
-      return undefined as unknown
-    }, data)
-    return value !== undefined ? String(value) : null
+    const values = yaml
+      .loadAll(content)
+      .map((data) =>
+        path.split('.').reduce((o: unknown, k: string): unknown => {
+          if (o && typeof o === 'object' && k in o)
+            return o[k as keyof typeof o]
+          return undefined
+        }, data)
+      )
+      .filter((value) => value !== undefined)
+    if (values.length > 1) throw new Error(`Ambiguous YAML path: ${path}`)
+    return values.length ? String(values[0]) : null
   } catch {
-    const targetKey = path.split('.').pop()
-    const match = content.match(
-      new RegExp(`^\\s*${targetKey}:\\s*["']?([^#\\n"']+)`, 'm')
-    )
-    return match ? match[1].trim() : null
+    throw new Error(`Could not read YAML path ${path} in ${file}`)
   }
 }
 

@@ -31,6 +31,39 @@ describe('file-updater', () => {
     expect(updated).toBe('image: busybox:1.37.0')
   })
 
+  it('updates the second container in a multi-document manifest without touching nested lists', () => {
+    const content = `kind: ServiceAccount
+metadata:
+  name: app
+---
+kind: Deployment
+spec:
+  template:
+    spec:
+      initContainers:
+        - image: busybox:1
+      containers:
+        - image: other:1
+          env:
+            - name: FOO
+              value: bar
+        - name: python
+          image: python:3.13-alpine
+`
+    fs.writeFileSync(testFile, content)
+    setYamlValue(
+      testFile,
+      'spec.template.spec.containers.1.image',
+      '3.15.2-alpine',
+      'kubernetes',
+      false
+    )
+    const updated = fs.readFileSync(testFile, 'utf8')
+    expect(updated).toContain('image: python:3.15.2-alpine')
+    expect(updated).toContain('image: other:1')
+    expect(updated).toContain('image: busybox:1')
+  })
+
   it('updates a value and preserves trailing comments', () => {
     const content = 'image: busybox:1.35 # stay here'
     fs.writeFileSync(testFile, content)

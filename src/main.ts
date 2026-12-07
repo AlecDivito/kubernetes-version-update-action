@@ -66,14 +66,15 @@ export async function run(): Promise<void> {
     if (config.source === 'ghcr' && config.type !== 'kubernetes') {
       throw new Error('GHCR source requires type kubernetes')
     }
-    const releaseVersion = (tag: string): string => {
-      if (!config.imageTagSuffix) return tag
-      if (!tag.endsWith(config.imageTagSuffix)) {
-        throw new Error(
-          `Image tag ${tag} does not end in ${config.imageTagSuffix}`
-        )
+    const releaseVersion = (
+      tag: string,
+      suffix = config.imageTagSuffix
+    ): string => {
+      if (!suffix) return tag
+      if (!tag.endsWith(suffix)) {
+        throw new Error(`Image tag ${tag} does not end in ${suffix}`)
       }
-      return tag.slice(0, -config.imageTagSuffix.length)
+      return tag.slice(0, -suffix.length)
     }
 
     setGlobalDryRun(config.dryRun)
@@ -103,7 +104,8 @@ export async function run(): Promise<void> {
         currentVerRaw = getYamlValue(firstTarget.file, firstTarget.path) || ''
         if (config.type === 'kubernetes' && currentVerRaw.includes(':')) {
           currentVerRaw = releaseVersion(
-            currentVerRaw.split('@')[0].split(':').pop()!
+            currentVerRaw.split('@')[0].split(':').pop()!,
+            firstTarget.imageTagSuffix ?? config.imageTagSuffix
           )
         }
       } catch (e: unknown) {
@@ -285,7 +287,8 @@ export async function run(): Promise<void> {
         let tCurrentVerRaw = imageValue
         if (config.type === 'kubernetes' && tCurrentVerRaw.includes(':')) {
           tCurrentVerRaw = releaseVersion(
-            tCurrentVerRaw.split('@')[0].split(':').pop()!
+            tCurrentVerRaw.split('@')[0].split(':').pop()!,
+            target.imageTagSuffix ?? config.imageTagSuffix
           )
         }
 
@@ -301,7 +304,9 @@ export async function run(): Promise<void> {
               ? `v${latestVerNormalized}`
               : latestVerNormalized
 
-          let imageTag = targetVersion + (config.imageTagSuffix || '')
+          let imageTag =
+            targetVersion +
+            (target.imageTagSuffix ?? config.imageTagSuffix ?? '')
           if (imageValue.includes('@')) {
             if (
               config.source !== 'ghcr' ||
