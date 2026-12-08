@@ -152,6 +152,52 @@ describe('End-to-End Version Update Action', () => {
     )
   })
 
+  it('updates multiple images while preserving each target variant', async () => {
+    const originalInput = mockCore.getInput.getMockImplementation()!
+    ;(mockCore.getInput as jest.Mock).mockImplementation((name: unknown) => {
+      if (name === 'targets')
+        return JSON.stringify([
+          {
+            file: testManifestPath,
+            path: 'spec.template.spec.containers.0.image',
+            imageTagSuffix: '-alpine'
+          },
+          {
+            file: testManifestPath,
+            path: 'spec.template.spec.containers.1.image',
+            imageTagSuffix: '-slim'
+          }
+        ])
+      if (name === 'openai_api_key') return ''
+      return originalInput(name)
+    })
+    fs.writeFileSync(
+      testManifestPath,
+      'spec:\n  template:\n    spec:\n      containers:\n      - image: python:3.13-alpine\n      - image: python:3.10-slim\n'
+    )
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const octokit = mockGithub.getOctokit('fake-token') as any
+    octokit.rest.repos.listReleases.mockResolvedValue({
+      data: [
+        {
+          tag_name: '3.15.2',
+          html_url: 'http://example.com/new',
+          published_at: '2026-01-01'
+        },
+        {
+          tag_name: '3.13',
+          html_url: 'http://example.com/old',
+          published_at: '2025-01-01'
+        }
+      ]
+    })
+    await run()
+    expect(mockCore.setFailed).not.toHaveBeenCalled()
+    const updated = fs.readFileSync(testManifestPath, 'utf8')
+    expect(updated).toContain('python:3.15.2-alpine')
+    expect(updated).toContain('python:3.15.2-slim')
+  })
+
   it('updates a GHCR image using its published variant and major', async () => {
     const originalInput = mockCore.getInput.getMockImplementation()!
     ;(mockCore.getInput as jest.Mock).mockImplementation((name: unknown) => {

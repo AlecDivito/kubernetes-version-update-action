@@ -1,6 +1,7 @@
 export interface Target {
   file: string
   path: string
+  imageTagSuffix?: string
 }
 
 export interface AppConfig {
