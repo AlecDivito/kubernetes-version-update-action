@@ -11,6 +11,38 @@ export class GitHubService {
     this.octokit = github.getOctokit(token)
   }
 
+  async fetchReleaseAssetDigests(
+    owner: string,
+    repo: string,
+    tag: string,
+    names: string[]
+  ): Promise<Map<string, string>> {
+    if (new Set(names).size !== names.length) {
+      throw new Error('Release asset names must be unique')
+    }
+    const { data: release } = await this.octokit.rest.repos.getReleaseByTag({
+      owner,
+      repo,
+      tag
+    })
+    const result = new Map<string, string>()
+    for (const name of names) {
+      const matching = release.assets.filter((asset) => asset.name === name)
+      const digest = matching[0]?.digest
+      if (
+        matching.length !== 1 ||
+        !digest ||
+        !/^sha256:[a-f0-9]{64}$/.test(digest)
+      ) {
+        throw new Error(
+          `Missing or invalid SHA-256 digest for release asset ${name}`
+        )
+      }
+      result.set(name, digest.slice('sha256:'.length))
+    }
+    return result
+  }
+
   async fetchAllReleases(
     owner: string,
     repo: string,

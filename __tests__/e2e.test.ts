@@ -17,7 +17,8 @@ const mockGithub = {
   getOctokit: jest.fn().mockReturnValue({
     rest: {
       repos: {
-        listReleases: jest.fn()
+        listReleases: jest.fn(),
+        getReleaseByTag: jest.fn()
       },
       pulls: {
         create: jest.fn().mockReturnValue({ data: { number: 123 } }),
@@ -114,6 +115,88 @@ describe('End-to-End Version Update Action', () => {
     if (fs.existsSync(testManifestPath)) {
       fs.unlinkSync(testManifestPath)
     }
+  })
+
+  it('updates a version and both release-asset digests together', async () => {
+    const originalInput = mockCore.getInput.getMockImplementation()!
+    ;(mockCore.getInput as jest.Mock).mockImplementation((name: unknown) => {
+      if (name === 'targets')
+        return JSON.stringify([
+          { file: testManifestPath, path: 'data.VERSION' },
+          {
+            file: testManifestPath,
+            path: 'data.AMD',
+            releaseAsset: 'amd.tar.gz'
+          },
+          {
+            file: testManifestPath,
+            path: 'data.ARM',
+            releaseAsset: 'arm.tar.gz'
+          }
+        ])
+      if (name === 'openai_api_key') return ''
+      return originalInput(name)
+    })
+    fs.writeFileSync(
+      testManifestPath,
+      `data:\n  VERSION: '1.0.0'\n  AMD: '${'a'.repeat(64)}'\n  ARM: '${'b'.repeat(64)}'\n`
+    )
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const octokit = mockGithub.getOctokit('fake-token') as any
+    octokit.rest.repos.listReleases.mockResolvedValue({
+      data: [
+        { tag_name: 'v2.0.0', published_at: '2026-01-01' },
+        { tag_name: 'v1.0.0', published_at: '2025-01-01' }
+      ]
+    })
+    octokit.rest.repos.getReleaseByTag.mockResolvedValue({
+      data: {
+        assets: [
+          { name: 'amd.tar.gz', digest: `sha256:${'c'.repeat(64)}` },
+          { name: 'arm.tar.gz', digest: `sha256:${'d'.repeat(64)}` }
+        ]
+      }
+    })
+    await run()
+    const updated = fs.readFileSync(testManifestPath, 'utf8')
+    expect(updated).toContain("VERSION: '2.0.0'")
+    expect(updated).toContain('c'.repeat(64))
+    expect(updated).toContain('d'.repeat(64))
+    expect(mockCore.setFailed).not.toHaveBeenCalled()
+  })
+
+  it('does not modify a version when an asset digest is missing', async () => {
+    const originalInput = mockCore.getInput.getMockImplementation()!
+    ;(mockCore.getInput as jest.Mock).mockImplementation((name: unknown) => {
+      if (name === 'targets')
+        return JSON.stringify([
+          { file: testManifestPath, path: 'data.VERSION' },
+          {
+            file: testManifestPath,
+            path: 'data.AMD',
+            releaseAsset: 'amd.tar.gz'
+          }
+        ])
+      return originalInput(name)
+    })
+    const original = `data:\n  VERSION: '1.0.0'\n  AMD: '${'a'.repeat(64)}'\n`
+    fs.writeFileSync(testManifestPath, original)
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const octokit = mockGithub.getOctokit('fake-token') as any
+    octokit.rest.repos.listReleases.mockResolvedValue({
+      data: [
+        { tag_name: 'v2.0.0', published_at: '2026-01-01' },
+        { tag_name: 'v1.0.0', published_at: '2025-01-01' }
+      ]
+    })
+    octokit.rest.repos.getReleaseByTag.mockResolvedValue({
+      data: { assets: [] }
+    })
+    await run()
+    expect(fs.readFileSync(testManifestPath, 'utf8')).toBe(original)
+    expect(mockCore.setFailed).toHaveBeenCalledWith(
+      expect.stringContaining('Missing or invalid SHA-256')
+    )
   })
 
   it('preserves an image variant while selecting stable GitHub releases', async () => {

@@ -101,6 +101,10 @@ export async function run(): Promise<void> {
       try {
         const firstTarget = config.targets[0]
         if (!firstTarget) throw new Error('No targets defined for application')
+        if (firstTarget.releaseAsset)
+          throw new Error(
+            'First target must be the version, not a release asset'
+          )
         currentVerRaw = getYamlValue(firstTarget.file, firstTarget.path) || ''
         if (config.type === 'kubernetes' && currentVerRaw.includes(':')) {
           currentVerRaw = releaseVersion(
@@ -282,7 +286,9 @@ export async function run(): Promise<void> {
       }
     } else {
       let ghcrDigest: string | undefined
-      for (const target of config.targets) {
+      for (const target of config.targets.filter(
+        (item) => !item.releaseAsset
+      )) {
         const imageValue = getYamlValue(target.file, target.path) || ''
         let tCurrentVerRaw = imageValue
         if (config.type === 'kubernetes' && tCurrentVerRaw.includes(':')) {
@@ -323,6 +329,46 @@ export async function run(): Promise<void> {
             target,
             currentVerRaw: tCurrentVerRaw,
             targetVersion: imageTag
+          })
+        }
+      }
+    }
+
+    const assetTargets = config.targets.filter((target) => target.releaseAsset)
+    if (assetTargets.length) {
+      if (
+        config.source !== 'github' ||
+        config.type !== 'kubernetes' ||
+        !owner ||
+        !repoName ||
+        !config.targets.some((target) => !target.releaseAsset)
+      ) {
+        throw new Error(
+          'Release assets require a GitHub version target and kubernetes type'
+        )
+      }
+      const digests = await ghService.fetchReleaseAssetDigests(
+        owner,
+        repoName,
+        latestRelease.tag_name,
+        assetTargets.map((target) => target.releaseAsset!)
+      )
+      for (const target of assetTargets) {
+        const current = getYamlValue(target.file, target.path) || ''
+        const digest = digests.get(target.releaseAsset!)!
+        if (!/^[a-f0-9]{64}$/.test(current))
+          throw new Error(
+            `Invalid current asset digest: ${target.releaseAsset}`
+          )
+        if (current !== digest) {
+          if (updatesNeeded.length === 0)
+            throw new Error(
+              `Digest changed without a version change: ${target.releaseAsset}`
+            )
+          updatesNeeded.push({
+            target,
+            currentVerRaw: current,
+            targetVersion: digest
           })
         }
       }
