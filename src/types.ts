@@ -2,6 +2,7 @@ export interface Target {
   file: string
   path: string
   imageTagSuffix?: string
+  releaseAsset?: string
 }
 
 export interface AppConfig {

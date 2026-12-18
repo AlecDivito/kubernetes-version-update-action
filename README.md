@@ -223,3 +223,29 @@ node --env-file=.env dist/index.js
   quotes inside.
 - **Permissions**: Ensure your `GITHUB_TOKEN` has `contents: write` and
   `pull-requests: write` permissions if you turn off dry run.
+
+### GitHub release assets
+
+For GitHub releases, `kubernetes` targets may include `releaseAsset` on digest
+fields. Put the version target first, followed by one target for each exact
+release asset name. Each digest field stores the 64-character SHA-256 hex value.
+The action reads digests from GitHub's release metadata and updates them in the
+same PR as the version. It fails before writing files if an asset or digest is
+missing, or if a digest changes while the version stays the same. GitHub's
+metadata and the downloaded assets share an upstream trust source; this check
+detects a changed or corrupted download, not a compromised release publisher.
+
+```yaml
+targets:
+  - { file: tools.yaml, path: data.VERSION }
+  - {
+      file: tools.yaml,
+      path: data.AMD64_SHA256,
+      releaseAsset: tool-amd64.tar.gz
+    }
+  - {
+      file: tools.yaml,
+      path: data.ARM64_SHA256,
+      releaseAsset: tool-arm64.tar.gz
+    }
+```

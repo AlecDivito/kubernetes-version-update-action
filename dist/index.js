@@ -57317,6 +57317,28 @@ class GitHubService {
     constructor(token) {
         this.octokit = getOctokit(token);
     }
+    async fetchReleaseAssetDigests(owner, repo, tag, names) {
+        if (new Set(names).size !== names.length) {
+            throw new Error('Release asset names must be unique');
+        }
+        const { data: release } = await this.octokit.rest.repos.getReleaseByTag({
+            owner,
+            repo,
+            tag
+        });
+        const result = new Map();
+        for (const name of names) {
+            const matching = release.assets.filter((asset) => asset.name === name);
+            const digest = matching[0]?.digest;
+            if (matching.length !== 1 ||
+                !digest ||
+                !/^sha256:[a-f0-9]{64}$/.test(digest)) {
+                throw new Error(`Missing or invalid SHA-256 digest for release asset ${name}`);
+            }
+            result.set(name, digest.slice('sha256:'.length));
+        }
+        return result;
+    }
     async fetchAllReleases(owner, repo, currentVersion, maxReleases) {
         const cur = normalizeVersion(currentVersion);
         // If maxReleases is Infinity, we'll fetch up to 20 pages (600 releases) as a safety limit.
@@ -60755,6 +60777,8 @@ async function run() {
                 const firstTarget = config.targets[0];
                 if (!firstTarget)
                     throw new Error('No targets defined for application');
+                if (firstTarget.releaseAsset)
+                    throw new Error('First target must be the version, not a release asset');
                 currentVerRaw = getYamlValue(firstTarget.file, firstTarget.path) || '';
                 if (config.type === 'kubernetes' && currentVerRaw.includes(':')) {
                     currentVerRaw = releaseVersion(currentVerRaw.split('@')[0].split(':').pop(), firstTarget.imageTagSuffix ?? config.imageTagSuffix);
@@ -60875,7 +60899,7 @@ async function run() {
         }
         else {
             let ghcrDigest;
-            for (const target of config.targets) {
+            for (const target of config.targets.filter((item) => !item.releaseAsset)) {
                 const imageValue = getYamlValue(target.file, target.path) || '';
                 let tCurrentVerRaw = imageValue;
                 if (config.type === 'kubernetes' && tCurrentVerRaw.includes(':')) {
@@ -60903,6 +60927,32 @@ async function run() {
                         target,
                         currentVerRaw: tCurrentVerRaw,
                         targetVersion: imageTag
+                    });
+                }
+            }
+        }
+        const assetTargets = config.targets.filter((target) => target.releaseAsset);
+        if (assetTargets.length) {
+            if (config.source !== 'github' ||
+                config.type !== 'kubernetes' ||
+                !owner ||
+                !repoName ||
+                !config.targets.some((target) => !target.releaseAsset)) {
+                throw new Error('Release assets require a GitHub version target and kubernetes type');
+            }
+            const digests = await ghService.fetchReleaseAssetDigests(owner, repoName, latestRelease.tag_name, assetTargets.map((target) => target.releaseAsset));
+            for (const target of assetTargets) {
+                const current = getYamlValue(target.file, target.path) || '';
+                const digest = digests.get(target.releaseAsset);
+                if (!/^[a-f0-9]{64}$/.test(current))
+                    throw new Error(`Invalid current asset digest: ${target.releaseAsset}`);
+                if (current !== digest) {
+                    if (updatesNeeded.length === 0)
+                        throw new Error(`Digest changed without a version change: ${target.releaseAsset}`);
+                    updatesNeeded.push({
+                        target,
+                        currentVerRaw: current,
+                        targetVersion: digest
                     });
                 }
             }
