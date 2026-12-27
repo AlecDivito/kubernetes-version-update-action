@@ -43,8 +43,8 @@ inputs:
     type: string
   image_tag_suffix:
     description:
-      Suffix to preserve on Kubernetes image tags or Dockerfile FROM tags,
-      such as -alpine.
+      Suffix to preserve on Kubernetes image tags or Dockerfile FROM tags, such
+      as -alpine.
     required: false
   version_major:
     description: Restrict GHCR updates to this numeric major version.

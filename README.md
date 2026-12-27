@@ -2,10 +2,10 @@
 
 ![Code coverage](./badges/coverage.svg)
 
-Updates application versions in YAML files (Kubernetes manifests or Helm
-charts) and image tags pinned in Dockerfiles, and opens Pull Requests with an
-optional AI-powered risk assessment. One application per invocation. No cluster
-access required.
+Updates application versions in YAML files (Kubernetes manifests or Helm charts)
+and image tags pinned in Dockerfiles, and opens Pull Requests with an optional
+AI-powered risk assessment. One application per invocation. No cluster access
+required.
 
 Blog post:
 [Keeping my Homelab up to date without losing my mind](https://alecdivito.com/keeping-my-homelab-up-to-date-without-losing-my-mind/).
@@ -15,28 +15,28 @@ Blog post:
 Requires `contents: write` and `pull-requests: write` on `GITHUB_TOKEN` unless
 `dry_run` is `true`.
 
-| Name                     | Description                                                                                                                                              | Required | Default                                        |
-| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ---------------------------------------------- |
-| `github_token`           | GitHub token for API requests and Git operations.                                                                                                        | Yes      | `${{ github.token }}`                          |
-| `repo`                   | Upstream repository or image name (e.g. `owner/repo`).                                                                                                   | Yes      | -                                              |
-| `type`                   | `kubernetes` (image tag), `helm` (chart revision), `dockerfile` (image tags in `FROM` lines), or `manual` (config only).                                 | Yes      | `kubernetes`                                   |
-| `source`                 | Version source: `github`, `dockerhub`, or public `ghcr`.                                                                                                 | No       | `github`                                       |
+| Name                     | Description                                                                                                                                                                            | Required | Default                                        |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ---------------------------------------------- |
+| `github_token`           | GitHub token for API requests and Git operations.                                                                                                                                      | Yes      | `${{ github.token }}`                          |
+| `repo`                   | Upstream repository or image name (e.g. `owner/repo`).                                                                                                                                 | Yes      | -                                              |
+| `type`                   | `kubernetes` (image tag), `helm` (chart revision), `dockerfile` (image tags in `FROM` lines), or `manual` (config only).                                                               | Yes      | `kubernetes`                                   |
+| `source`                 | Version source: `github`, `dockerhub`, or public `ghcr`.                                                                                                                               | No       | `github`                                       |
 | `targets`                | JSON array of `{ "file", "path" }` to update (not used for `manual` or `dockerfile`). Each Kubernetes or Dockerfile target may set `imageTagSuffix` to preserve its own image variant. | No       | -                                              |
-| `version`                | Current version (required for `manual`).                                                                                                                 | No       | -                                              |
-| `description`            | Upgrade context for AI analysis and manual PR bodies.                                                                                                    | No       | -                                              |
-| `release_filter`         | Substring filter when a repository publishes many releases.                                                                                              | No       | -                                              |
-| `version_lag`            | Versions to stay behind latest (e.g. `1`).                                                                                                               | No       | `0`                                            |
-| `version_lag_depth`      | Lag depth: `major`, `minor`, or `patch`.                                                                                                                 | No       | `minor`                                        |
-| `openai_base_url`        | OpenAI-compatible API base URL.                                                                                                                          | No       | -                                              |
-| `openai_model`           | Model name.                                                                                                                                              | No       | -                                              |
-| `openai_api_key`         | API key.                                                                                                                                                 | No       | -                                              |
-| `openai_max_note_length` | Max release-note length before chunking for AI.                                                                                                          | No       | `15000`                                        |
-| `max_releases`           | Max releases to fetch/analyze.                                                                                                                           | No       | `Infinity`                                     |
-| `include_prereleases`    | Include prerelease versions.                                                                                                                             | No       | `false`                                        |
-| `config_file`            | Path to app list for `manual` updates and dead-app cleanup.                                                                                              | No       | `versions-config.yaml`                         |
-| `dry_run`                | Log only; skip Git operations and PR creation.                                                                                                           | No       | `false`                                        |
-| `git_user_name`          | Git commit author name.                                                                                                                                  | No       | `github-actions[bot]`                          |
-| `git_user_email`         | Git commit author email.                                                                                                                                 | No       | `github-actions[bot]@users.noreply.github.com` |
+| `version`                | Current version (required for `manual`).                                                                                                                                               | No       | -                                              |
+| `description`            | Upgrade context for AI analysis and manual PR bodies.                                                                                                                                  | No       | -                                              |
+| `release_filter`         | Substring filter when a repository publishes many releases.                                                                                                                            | No       | -                                              |
+| `version_lag`            | Versions to stay behind latest (e.g. `1`).                                                                                                                                             | No       | `0`                                            |
+| `version_lag_depth`      | Lag depth: `major`, `minor`, or `patch`.                                                                                                                                               | No       | `minor`                                        |
+| `openai_base_url`        | OpenAI-compatible API base URL.                                                                                                                                                        | No       | -                                              |
+| `openai_model`           | Model name.                                                                                                                                                                            | No       | -                                              |
+| `openai_api_key`         | API key.                                                                                                                                                                               | No       | -                                              |
+| `openai_max_note_length` | Max release-note length before chunking for AI.                                                                                                                                        | No       | `15000`                                        |
+| `max_releases`           | Max releases to fetch/analyze.                                                                                                                                                         | No       | `Infinity`                                     |
+| `include_prereleases`    | Include prerelease versions.                                                                                                                                                           | No       | `false`                                        |
+| `config_file`            | Path to app list for `manual` updates and dead-app cleanup.                                                                                                                            | No       | `versions-config.yaml`                         |
+| `dry_run`                | Log only; skip Git operations and PR creation.                                                                                                                                         | No       | `false`                                        |
+| `git_user_name`          | Git commit author name.                                                                                                                                                                | No       | `github-actions[bot]`                          |
+| `git_user_email`         | Git commit author email.                                                                                                                                                               | No       | `github-actions[bot]@users.noreply.github.com` |
 
 For a public GHCR image, set `source: ghcr` and `repo` to the image path, such
 as `cloudnative-pg/postgresql`. Set `image_tag_suffix` to `-system-trixie` to
@@ -76,9 +76,9 @@ applications:
 
 Version sources are GitHub Releases (`source: github`, the default) and Docker
 Hub tag listings (`source: dockerhub`). Version lag, prerelease filtering,
-`release_filter`, AI risk-assessment PR summaries, and stale-PR closing all
-work the same as for other target types. Digest-pinned `FROM image@sha256:...`
-lines are left untouched.
+`release_filter`, AI risk-assessment PR summaries, and stale-PR closing all work
+the same as for other target types. Digest-pinned `FROM image@sha256:...` lines
+are left untouched.
 
 ## How I use it
 
