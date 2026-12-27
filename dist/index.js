@@ -8991,9 +8991,31 @@ function requireClientH1 () {
 	  finish () {
 	    assert(currentParser === null);
 	    assert(this.ptr != null);
-	    assert(!this.paused);
 
 	    const { llhttp } = this;
+
+	    // The peer closed the connection. If the body parser was paused by
+	    // backpressure we must finish parsing before signalling EOF, otherwise
+	    // llhttp_finish() would crash (it used to assert !paused) or report a
+	    // half-parsed message. Backpressure is advisory here: onData keeps buffering
+	    // delivered bytes into the response stream, so resume across pauses and
+	    // drain whatever is still buffered on the socket. A Content-Length/chunked
+	    // body reaches on_message_complete during execute(); an EOF-delimited body
+	    // stays paused (its length is unknown) and is completed by llhttp_finish().
+	    if (this.paused) {
+	      let data;
+	      do {
+	        llhttp.llhttp_resume(this.ptr);
+	        this.paused = false;
+	        data = this.socket.read() || EMPTY_BUF;
+	        this.execute(data);
+	      } while (this.paused && data.length > 0)
+
+	      if (this.paused) {
+	        llhttp.llhttp_resume(this.ptr);
+	        this.paused = false;
+	      }
+	    }
 
 	    let ret;
 
@@ -11125,8 +11147,17 @@ function requireRedirectHandler () {
 	    // Remove headers referring to the original URL.
 	    // By default it is Host only, unless it's a 303 (see below), which removes also all Content-* headers.
 	    // https://tools.ietf.org/html/rfc7231#section-6.4
-	    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, this.opts.origin !== origin);
+	    // this.opts.origin may be a URL object or a non-canonical string, while
+	    // origin is always URL.origin, so compare normalized origins.
+	    const crossOrigin = !this.opts.origin || new URL(this.opts.origin).origin !== origin;
+	    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, crossOrigin);
 	    this.opts.path = path;
+	    if (crossOrigin && this.opts.servername != null) {
+	      // A TLS servername chosen for the original host must not be used to
+	      // verify the certificate of another origin. Let the next request derive
+	      // it from the new host instead.
+	      this.opts.servername = null;
+	    }
 	    this.opts.origin = origin;
 	    this.opts.maxRedirections = 0;
 	    this.opts.query = null;
@@ -12845,7 +12876,10 @@ function requireProxyAgent () {
 	      : [];
 	    this[kRequestTls] = opts.requestTls;
 	    this[kProxyTls] = opts.proxyTls;
-	    this[kProxyHeaders] = opts.headers || {};
+	    // Copy the caller's headers: proxy-authorization is added below, and it
+	    // must not leak into an object the caller shares with other agents (such
+	    // as the HTTP and HTTPS proxies of an EnvHttpProxyAgent) or requests.
+	    this[kProxyHeaders] = { ...opts.headers };
 	    this[kTunnelProxy] = proxyTunnel;
 
 	    if (opts.auth && opts.token) {
@@ -13043,18 +13077,36 @@ function requireEnvHttpProxyAgent () {
 
 	    const { httpProxy, httpsProxy, noProxy, ...agentOpts } = opts;
 
-	    this[kNoProxyAgent] = new Agent(agentOpts);
+	    // The environment picks the route (direct, NO_PROXY or proxied), so the
+	    // TLS options for the target must apply on every route, merged the same
+	    // way: field by field, `connect` over `requestTls` over `tls`. The direct
+	    // Agent reads them from `connect` and `tls`, a ProxyAgent from
+	    // `requestTls`. A `connect` function is a custom connector: it is used
+	    // as-is on direct routes and cannot be applied to the target of a proxy.
+	    const { connect, tls, requestTls } = agentOpts;
+	    const connectOpts = typeof connect === 'function' ? undefined : connect;
+	    const tlsOpts = typeof tls === 'object' ? tls : undefined;
+
+	    this[kNoProxyAgent] = new Agent(
+	      requestTls && typeof connect !== 'function'
+	        ? { ...agentOpts, connect: { ...requestTls, ...connect } }
+	        : agentOpts
+	    );
+
+	    const proxyOpts = connectOpts || tlsOpts
+	      ? { ...agentOpts, requestTls: { ...tlsOpts, ...requestTls, ...connectOpts } }
+	      : agentOpts;
 
 	    const HTTP_PROXY = httpProxy ?? process.env.http_proxy ?? process.env.HTTP_PROXY;
 	    if (HTTP_PROXY) {
-	      this[kHttpProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTP_PROXY });
+	      this[kHttpProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTP_PROXY });
 	    } else {
 	      this[kHttpProxyAgent] = this[kNoProxyAgent];
 	    }
 
 	    const HTTPS_PROXY = httpsProxy ?? process.env.https_proxy ?? process.env.HTTPS_PROXY;
 	    if (HTTPS_PROXY) {
-	      this[kHttpsProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTPS_PROXY });
+	      this[kHttpsProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTPS_PROXY });
 	    } else {
 	      this[kHttpsProxyAgent] = this[kHttpProxyAgent];
 	    }
@@ -14509,6 +14561,9 @@ function requireApiStream () {
 	    this.body = body;
 	    this.onInfo = onInfo || null;
 	    this.throwOnError = throwOnError || false;
+	    // Set once the factory's writable is tracked: from then on its lifecycle
+	    // owns the callback, which must not be invoked from onError.
+	    this.responseStarted = false;
 
 	    if (util.isStream(body)) {
 	      body.on('error', (err) => {
@@ -14587,12 +14642,16 @@ function requireApiStream () {
 	        }
 
 	        this.callback = null;
-	        this.runInAsyncScope(callback, null, err || null, { opaque, trailers });
+	        if (callback) {
+	          this.runInAsyncScope(callback, null, err || null, { opaque, trailers });
+	        }
 
 	        if (err) {
 	          abort();
 	        }
 	      });
+
+	      this.responseStarted = true;
 	    }
 
 	    res.on('drain', resume);
@@ -14636,7 +14695,7 @@ function requireApiStream () {
 	    if (res) {
 	      this.res = null;
 	      util.destroy(res, err);
-	    } else if (callback) {
+	    } else if (callback && !this.responseStarted) {
 	      this.callback = null;
 	      queueMicrotask(() => {
 	        this.runInAsyncScope(callback, null, err, { opaque });
@@ -16240,6 +16299,9 @@ function requireGlobal () {
 	const { InvalidArgumentError } = requireErrors();
 	const Agent = requireAgent();
 
+	// Fallback storage for when globalThis is not extensible (e.g. frozen)
+	let fallbackDispatcher;
+
 	if (getGlobalDispatcher() === undefined) {
 	  setGlobalDispatcher(new Agent());
 	}
@@ -16248,16 +16310,27 @@ function requireGlobal () {
 	  if (!agent || typeof agent.dispatch !== 'function') {
 	    throw new InvalidArgumentError('Argument agent must implement Agent')
 	  }
-	  Object.defineProperty(globalThis, globalDispatcher, {
-	    value: agent,
-	    writable: true,
-	    enumerable: false,
-	    configurable: false
-	  });
+
+	  try {
+	    Object.defineProperty(globalThis, globalDispatcher, {
+	      value: agent,
+	      writable: true,
+	      enumerable: false,
+	      configurable: false
+	    });
+	  } catch (err) {
+	    // globalThis is not extensible (e.g. Object.freeze(globalThis))
+	    // Use fallback storage instead
+	    if (err instanceof TypeError) {
+	      fallbackDispatcher = agent;
+	      return
+	    }
+	    throw err
+	  }
 	}
 
 	function getGlobalDispatcher () {
-	  return globalThis[globalDispatcher]
+	  return globalThis[globalDispatcher] ?? fallbackDispatcher
 	}
 
 	global$1 = {
@@ -24130,11 +24203,11 @@ function requireUtil$2 () {
 	return util$2;
 }
 
-var parse$1;
+var parse$2;
 var hasRequiredParse;
 
 function requireParse () {
-	if (hasRequiredParse) return parse$1;
+	if (hasRequiredParse) return parse$2;
 	hasRequiredParse = 1;
 
 	const { maxNameValuePairSize, maxAttributeValueSize } = requireConstants$1();
@@ -24441,11 +24514,11 @@ function requireParse () {
 	  return parseUnparsedAttributes(unparsedAttributes, cookieAttributeList)
 	}
 
-	parse$1 = {
+	parse$2 = {
 	  parseSetCookie,
 	  parseUnparsedAttributes
 	};
-	return parse$1;
+	return parse$2;
 }
 
 var cookies;
@@ -25080,7 +25153,7 @@ function requireUtil$1 () {
 
 	const { kReadyState, kController, kResponse, kBinaryType, kWebSocketURL } = requireSymbols();
 	const { states, opcodes } = requireConstants();
-	const { ErrorEvent, createFastMessageEvent } = requireEvents();
+	const { ErrorEvent, CloseEvent, createFastMessageEvent } = requireEvents();
 	const { isUtf8 } = require$$0;
 	const { collectASequenceOfCodePointsFast, removeHTTPWhitespace } = requireDataUrl();
 
@@ -25280,11 +25353,26 @@ function requireUtil$1 () {
 	    response.socket.destroy();
 	  }
 
+	  // A connection that was never established has no socket close listener,
+	  // so the connection is closed here instead of in onSocketClose.
+	  const wasConnecting = isConnecting(ws);
+
+	  if (wasConnecting) {
+	    ws[kReadyState] = states.CLOSED;
+	  }
+
 	  if (reason) {
 	    // TODO: process.nextTick
 	    fireEvent('error', ws, (type, init) => new ErrorEvent(type, init), {
 	      error: new Error(reason),
 	      message: reason
+	    });
+	  }
+
+	  if (wasConnecting) {
+	    fireEvent('close', ws, (type, init) => new CloseEvent(type, init), {
+	      wasClean: false,
+	      code: 1006
 	    });
 	  }
 	}
@@ -25520,7 +25608,7 @@ function requireConnection () {
 	  kReceivedClose,
 	  kResponse
 	} = requireSymbols();
-	const { fireEvent, failWebsocketConnection, isClosing, isClosed, isEstablished, parseExtensions } = requireUtil$1();
+	const { fireEvent, failWebsocketConnection, isConnecting, isClosing, isClosed, isEstablished, parseExtensions } = requireUtil$1();
 	const { channels } = requireDiagnostics();
 	const { CloseEvent } = requireEvents();
 	const { makeRequest } = requireRequest();
@@ -25619,7 +25707,10 @@ function requireConnection () {
 	      // 1. If response is a network error or its status is not 101,
 	      //    fail the WebSocket connection.
 	      if (response.type === 'error' || response.status !== 101) {
-	        failWebsocketConnection(ws, 'Received network error or non-101 status code.');
+	        // close() aborts the fetch after it has already failed the connection.
+	        if (isConnecting(ws)) {
+	          failWebsocketConnection(ws, 'Received network error or non-101 status code.');
+	        }
 	        return
 	      }
 
@@ -30819,7 +30910,7 @@ function isKeyOperator(operator) {
 function getValues(context, operator, key, modifier) {
   var value = context[key], result = [];
   if (isDefined(value) && value !== "") {
-    if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+    if (typeof value === "string" || typeof value === "number" || typeof value === "bigint" || typeof value === "boolean") {
       value = value.toString();
       if (modifier && modifier !== "*") {
         value = value.substring(0, parseInt(modifier, 10));
@@ -30895,7 +30986,9 @@ function expand(template, context) {
         }
         expression.split(/,/g).forEach(function(variable) {
           var tmp = /([^:\*]*)(?::(\d+)|(\*))?/.exec(variable);
-          values.push(getValues(context, operator, tmp[1], tmp[2] || tmp[3]));
+          values.push(
+            ...getValues(context, operator, tmp[1], tmp[2] || tmp[3])
+          );
         });
         if (operator && operator !== "+") {
           var separator = ",";
@@ -30921,7 +31014,7 @@ function expand(template, context) {
 }
 
 // pkg/dist-src/parse.js
-function parse(options) {
+function parse$1(options) {
   let method = options.method.toUpperCase();
   let url = (options.url || "/").replace(/:([a-z]\w+)/g, "{$1}");
   let headers = Object.assign({}, options.headers);
@@ -30987,7 +31080,7 @@ function parse(options) {
 
 // pkg/dist-src/endpoint-with-defaults.js
 function endpointWithDefaults(defaults, route, options) {
-  return parse(merge(defaults, route, options));
+  return parse$1(merge(defaults, route, options));
 }
 
 // pkg/dist-src/with-defaults.js
@@ -30998,192 +31091,865 @@ function withDefaults$2(oldDefaults, newDefaults) {
     DEFAULTS: DEFAULTS2,
     defaults: withDefaults$2.bind(null, DEFAULTS2),
     merge: merge.bind(null, DEFAULTS2),
-    parse
+    parse: parse$1
   });
 }
 
 // pkg/dist-src/index.js
 var endpoint = withDefaults$2(null, DEFAULTS);
 
-var fastContentTypeParse = {};
-
-var hasRequiredFastContentTypeParse;
-
-function requireFastContentTypeParse () {
-	if (hasRequiredFastContentTypeParse) return fastContentTypeParse;
-	hasRequiredFastContentTypeParse = 1;
-
-	const NullObject = function NullObject () { };
-	NullObject.prototype = Object.create(null);
-
-	/**
-	 * RegExp to match *( ";" parameter ) in RFC 7231 sec 3.1.1.1
-	 *
-	 * parameter     = token "=" ( token / quoted-string )
-	 * token         = 1*tchar
-	 * tchar         = "!" / "#" / "$" / "%" / "&" / "'" / "*"
-	 *               / "+" / "-" / "." / "^" / "_" / "`" / "|" / "~"
-	 *               / DIGIT / ALPHA
-	 *               ; any VCHAR, except delimiters
-	 * quoted-string = DQUOTE *( qdtext / quoted-pair ) DQUOTE
-	 * qdtext        = HTAB / SP / %x21 / %x23-5B / %x5D-7E / obs-text
-	 * obs-text      = %x80-FF
-	 * quoted-pair   = "\" ( HTAB / SP / VCHAR / obs-text )
-	 */
-	const paramRE = /; *([!#$%&'*+.^\w`|~-]+)=("(?:[\v\u0020\u0021\u0023-\u005b\u005d-\u007e\u0080-\u00ff]|\\[\v\u0020-\u00ff])*"|[!#$%&'*+.^\w`|~-]+) */gu;
-
-	/**
-	 * RegExp to match quoted-pair in RFC 7230 sec 3.2.6
-	 *
-	 * quoted-pair = "\" ( HTAB / SP / VCHAR / obs-text )
-	 * obs-text    = %x80-FF
-	 */
-	const quotedPairRE = /\\([\v\u0020-\u00ff])/gu;
-
-	/**
-	 * RegExp to match type in RFC 7231 sec 3.1.1.1
-	 *
-	 * media-type = type "/" subtype
-	 * type       = token
-	 * subtype    = token
-	 */
-	const mediaTypeRE = /^[!#$%&'*+.^\w|~-]+\/[!#$%&'*+.^\w|~-]+$/u;
-
-	// default ContentType to prevent repeated object creation
-	const defaultContentType = { type: '', parameters: new NullObject() };
-	Object.freeze(defaultContentType.parameters);
-	Object.freeze(defaultContentType);
-
-	/**
-	 * Parse media type to object.
-	 *
-	 * @param {string|object} header
-	 * @return {Object}
-	 * @public
-	 */
-
-	function parse (header) {
-	  if (typeof header !== 'string') {
-	    throw new TypeError('argument header is required and must be a string')
-	  }
-
-	  let index = header.indexOf(';');
-	  const type = index !== -1
-	    ? header.slice(0, index).trim()
-	    : header.trim();
-
-	  if (mediaTypeRE.test(type) === false) {
-	    throw new TypeError('invalid media type')
-	  }
-
-	  const result = {
-	    type: type.toLowerCase(),
-	    parameters: new NullObject()
-	  };
-
-	  // parse parameters
-	  if (index === -1) {
-	    return result
-	  }
-
-	  let key;
-	  let match;
-	  let value;
-
-	  paramRE.lastIndex = index;
-
-	  while ((match = paramRE.exec(header))) {
-	    if (match.index !== index) {
-	      throw new TypeError('invalid parameter format')
-	    }
-
-	    index += match[0].length;
-	    key = match[1].toLowerCase();
-	    value = match[2];
-
-	    if (value[0] === '"') {
-	      // remove quotes and escapes
-	      value = value
-	        .slice(1, value.length - 1);
-
-	      quotedPairRE.test(value) && (value = value.replace(quotedPairRE, '$1'));
-	    }
-
-	    result.parameters[key] = value;
-	  }
-
-	  if (index !== header.length) {
-	    throw new TypeError('invalid parameter format')
-	  }
-
-	  return result
-	}
-
-	function safeParse (header) {
-	  if (typeof header !== 'string') {
-	    return defaultContentType
-	  }
-
-	  let index = header.indexOf(';');
-	  const type = index !== -1
-	    ? header.slice(0, index).trim()
-	    : header.trim();
-
-	  if (mediaTypeRE.test(type) === false) {
-	    return defaultContentType
-	  }
-
-	  const result = {
-	    type: type.toLowerCase(),
-	    parameters: new NullObject()
-	  };
-
-	  // parse parameters
-	  if (index === -1) {
-	    return result
-	  }
-
-	  let key;
-	  let match;
-	  let value;
-
-	  paramRE.lastIndex = index;
-
-	  while ((match = paramRE.exec(header))) {
-	    if (match.index !== index) {
-	      return defaultContentType
-	    }
-
-	    index += match[0].length;
-	    key = match[1].toLowerCase();
-	    value = match[2];
-
-	    if (value[0] === '"') {
-	      // remove quotes and escapes
-	      value = value
-	        .slice(1, value.length - 1);
-
-	      quotedPairRE.test(value) && (value = value.replace(quotedPairRE, '$1'));
-	    }
-
-	    result.parameters[key] = value;
-	  }
-
-	  if (index !== header.length) {
-	    return defaultContentType
-	  }
-
-	  return result
-	}
-
-	fastContentTypeParse.default = { parse, safeParse };
-	fastContentTypeParse.parse = parse;
-	fastContentTypeParse.safeParse = safeParse;
-	fastContentTypeParse.defaultContentType = defaultContentType;
-	return fastContentTypeParse;
+/*!
+ * content-type
+ * Copyright(c) 2015 Douglas Christopher Wilson
+ * MIT Licensed
+ */
+const SP = 32; // " "
+const HTAB = 9; // "\t"
+const SEMI = 59; // ";"
+const EQ = 61; // "="
+const DQUOTE = 34; // '"'
+const BSLASH = 92; // "\\"
+const COMMA = 44; // ","
+const LOWER_CASE = 1;
+const OWS = 2;
+const SEMI_FLAG = 4;
+const COMMA_FLAG = 8;
+const TOKEN_FLAG = 16;
+const NON_ASCII = 0xff00;
+const CASE_FLAGS = LOWER_CASE | NON_ASCII;
+/**
+ * Character flags used to normalize HTTP field values while scanning.
+ * Out-of-range reads intentionally coerce to zero in bitwise expressions.
+ */
+const CHAR_MAP = new Uint8Array(0x100);
+CHAR_MAP[HTAB] |= OWS;
+CHAR_MAP[SP] |= OWS;
+CHAR_MAP[SEMI] |= SEMI_FLAG;
+CHAR_MAP[COMMA] |= COMMA_FLAG;
+for (let code = 0x80 /* non-ASCII */; code <= 0xff; code++) {
+    CHAR_MAP[code] |= LOWER_CASE;
+}
+for (const char of "!#$%&'*+-.^_`|~") {
+    CHAR_MAP[char.charCodeAt(0)] |= TOKEN_FLAG;
+}
+for (let code = 0x30 /* 0 */; code <= 0x39 /* 9 */; code++) {
+    CHAR_MAP[code] |= TOKEN_FLAG;
+}
+for (let code = 0x41 /* A */; code <= 0x5a /* Z */; code++) {
+    CHAR_MAP[code] |= LOWER_CASE | TOKEN_FLAG;
+}
+for (let code = 0x61 /* a */; code <= 0x7a /* z */; code++) {
+    CHAR_MAP[code] |= TOKEN_FLAG;
+}
+/**
+ * Null object perf optimization. Faster than `Object.create(null)` and `{ __proto__: null }`.
+ */
+const NullObject = /* @__PURE__ */ (() => {
+    const C = function () { };
+    C.prototype = Object.create(null);
+    return C;
+})();
+/**
+ * Parse a `Content-Type` header.
+ */
+function parse(header, options) {
+    const stopFlags = SEMI_FLAG | (0);
+    const len = header.length;
+    let valueStart = 0;
+    while ((CHAR_MAP[header.charCodeAt(valueStart)] & OWS) !== 0) {
+        valueStart++;
+    }
+    let index = valueStart;
+    let typeFlags = 0;
+    let whitespace = -1;
+    let stop = 0;
+    while (index < len) {
+        const code = header.charCodeAt(index);
+        const flags = CHAR_MAP[code];
+        if ((flags & stopFlags) !== 0) {
+            stop |= flags & COMMA_FLAG;
+            break;
+        }
+        if ((flags & OWS) !== 0) {
+            if (whitespace === -1)
+                whitespace = index;
+        }
+        else {
+            whitespace = -1;
+        }
+        typeFlags |= (code & NON_ASCII) | flags;
+        index++;
+    }
+    const valueEnd = whitespace === -1 ? index : whitespace;
+    const value = header.slice(valueStart, valueEnd);
+    const type = (typeFlags & CASE_FLAGS) === 0 ? value : value.toLowerCase();
+    if (index === len || stop !== 0) {
+        return { type, index, parameters: new NullObject() };
+    }
+    return parseParameters(header, type, index, len, stopFlags);
+}
+/**
+ * Parses the parameters of a `Content-Type` header starting at the given index.
+ */
+function parseParameters(header, type, index, len, stopFlags) {
+    const parameters = new NullObject();
+    parameter: while (index < len) {
+        index++; // Skip over ;
+        while ((CHAR_MAP[header.charCodeAt(index)] & OWS) !== 0) {
+            index++;
+        }
+        const keyStart = index;
+        let keyFlags = 0;
+        let keyWhitespace = -1;
+        while (index < len) {
+            const code = header.charCodeAt(index);
+            const flags = CHAR_MAP[code];
+            if ((flags & stopFlags) !== 0) {
+                if ((flags & COMMA_FLAG) !== 0)
+                    break parameter;
+                continue parameter;
+            }
+            if (code === EQ) {
+                const keyEnd = keyWhitespace === -1 ? index : keyWhitespace;
+                const value = header.slice(keyStart, keyEnd);
+                const key = (keyFlags & CASE_FLAGS) === 0 ? value : value.toLowerCase();
+                index++;
+                while ((CHAR_MAP[header.charCodeAt(index)] & OWS) !== 0) {
+                    index++;
+                }
+                if (index < len && header.charCodeAt(index) === DQUOTE) {
+                    const quotedStart = ++index;
+                    let escaped = false;
+                    while (index < len) {
+                        const code = header.charCodeAt(index);
+                        if (code === DQUOTE) {
+                            if (parameters[key] === undefined) {
+                                parameters[key] = escaped
+                                    ? unescapeQuotedPairs(header, quotedStart, index)
+                                    : header.slice(quotedStart, index);
+                            }
+                            index++;
+                            let stop = 0;
+                            // Discard characters between quote and delimiter.
+                            while (index < len) {
+                                const code = header.charCodeAt(index);
+                                const flags = CHAR_MAP[code];
+                                if ((flags & stopFlags) !== 0) {
+                                    stop = flags & COMMA_FLAG;
+                                    break;
+                                }
+                                index++;
+                            }
+                            if (stop !== 0)
+                                break parameter;
+                            continue parameter;
+                        }
+                        if (code === BSLASH && index + 1 < len) {
+                            escaped = true;
+                            index += 2;
+                            continue;
+                        }
+                        index++;
+                    }
+                    continue parameter;
+                }
+                const valueStart = index;
+                let stop = 0;
+                let valueWhitespace = -1;
+                while (index < len) {
+                    const code = header.charCodeAt(index);
+                    const flags = CHAR_MAP[code];
+                    if ((flags & stopFlags) !== 0) {
+                        stop = flags & COMMA_FLAG;
+                        break;
+                    }
+                    if ((flags & OWS) !== 0) {
+                        if (valueWhitespace === -1)
+                            valueWhitespace = index;
+                    }
+                    else {
+                        valueWhitespace = -1;
+                    }
+                    index++;
+                }
+                if (parameters[key] === undefined) {
+                    const valueEnd = valueWhitespace === -1 ? index : valueWhitespace;
+                    parameters[key] = header.slice(valueStart, valueEnd);
+                }
+                if (stop !== 0)
+                    break parameter;
+                continue parameter;
+            }
+            if ((flags & OWS) !== 0) {
+                if (keyWhitespace === -1)
+                    keyWhitespace = index;
+            }
+            else {
+                keyWhitespace = -1;
+            }
+            keyFlags |= (code & NON_ASCII) | flags;
+            index++;
+        }
+    }
+    return { type, index, parameters };
+}
+/**
+ * Remove backslashes from quoted pairs in a known-terminated quoted string body.
+ */
+function unescapeQuotedPairs(str, start, end) {
+    let result = "";
+    for (let index = start; index < end; index++) {
+        if (str.charCodeAt(index) === BSLASH) {
+            result += str.slice(start, index);
+            start = ++index;
+        }
+    }
+    return result + str.slice(start, end);
 }
 
-var fastContentTypeParseExports = requireFastContentTypeParse();
+const intRegex = /^-?\d+$/;
+const noiseValue = /^-?\d+n+$/; // Noise - strings that match the custom format before being converted to it
+const originalStringify = JSON.stringify;
+const originalParse = JSON.parse;
+const customFormat = /^-?\d+n$/;
+
+const bigIntsStringify = /([\[:])?"(-?\d+)n"($|\s*[,\}\]])/g;
+const noiseStringify = /([\[:])?("-?\d+n+)n("$|"\s*[,\}\]])/g;
+
+/**
+ * @typedef {(this: any, key: string | number | undefined, value: any) => any} Replacer
+ * @typedef {(key: string | number | undefined, value: any, context?: { source: string }) => any} Reviver
+ */
+
+/**
+ * Checks if a value is unstringifiable according to native JSON.stringify rules.
+ *
+ * @param {any} val The value to check.
+ * @returns {boolean} True if the value is undefined, a function, or a symbol.
+ */
+const isUnstringifiable = (val) =>
+  val === undefined || typeof val === "function" || typeof val === "symbol";
+
+/**
+ * Checks if a value is a native JSON.rawJSON object (Node.js 22+).
+ *
+ * @param {any} val The value to check.
+ * @returns {boolean} True if the value is a RawJSON instance.
+ */
+const isRawJSON = (val) =>
+  typeof JSON.isRawJSON === "function" && JSON.isRawJSON(val);
+
+/**
+ * Decodes custom-format BigInt strings and unescapes noise strings.
+ *
+ * @param {any} value Candidate value to decode.
+ * @returns {any} Converted BigInt, unescaped noise string, or original value.
+ */
+const decodeMarkedString = (value) => {
+  if (typeof value !== "string") return value;
+
+  if (customFormat.test(value)) return BigInt(value.slice(0, -1));
+
+  if (noiseValue.test(value)) return value.slice(0, -1);
+
+  return value;
+};
+
+/**
+ * Invokes a user reviver function if provided, preserving receiver and arguments.
+ *
+ * @param {Reviver | undefined} reviver Custom reviver callback.
+ * @param {any} thisArg Receiver value (`this`) for the callback.
+ * @param {string | number | undefined} key Current property key or array index.
+ * @param {any} value Current value.
+ * @param {{ source: string }} [context] Native JSON.parse reviver context when available.
+ * @returns {any} Transformed value or original value when reviver is absent.
+ */
+const applyUserReviver = (reviver, thisArg, key, value, context) => {
+  if (typeof reviver !== "function") return value;
+
+  return reviver.call(thisArg, key, value, context);
+};
+
+/**
+ * Iteratively converts a JS value to a JSON string.
+ * Used as a fallback when the native JSON.stringify hits the Maximum Call Stack size.
+ * Fully compliant with JSON formatting (space), replacers, and toJSON behaviors.
+ *
+ * @param {any} rootValue The value to stringify.
+ * @param {Replacer | Array<string | number> | null} [replacer] User's custom replacer function.
+ * @param {string | number} [spaceParam] Indentation for pretty-printing.
+ * @returns {string | undefined} The generated JSON string.
+ */
+const stringifyIteratively = (rootValue, replacer, spaceParam) => {
+  let space = "";
+  const propertyList = Array.isArray(replacer)
+    ? new Set(replacer.map(String))
+    : null;
+  const supportsRawJSON = "rawJSON" in JSON;
+
+  /**
+   * Prepares a value for stringification by resolving toJSON, applying custom replacers,
+   * handling BigInts/noise strings, and unwrapping primitive objects.
+   *
+   * @param {object|Array} parent The parent object or array holding the value.
+   * @param {string} key The key associated with the value.
+   * @param {any} val The raw value to process.
+   * @returns {any} The processed value ready for stringification.
+   */
+  const prepareVal = (parent, key, val) => {
+    const isObject = val !== null && typeof val === "object";
+    const hasToJSON = isObject && typeof val.toJSON === "function";
+
+    if (hasToJSON) {
+      val = val.toJSON(key);
+    }
+
+    const isPostReplacerObject = val !== null && typeof val === "object";
+
+    if (isPostReplacerObject) {
+      const isPrimitiveWrapper =
+        val instanceof Number ||
+        val instanceof String ||
+        val instanceof Boolean;
+
+      if (isPrimitiveWrapper) {
+        val = val.valueOf();
+      }
+    }
+
+    if (!supportsRawJSON && typeof val === "string" && noiseValue.test(val)) {
+      return val + "n";
+    }
+
+    if (typeof val === "bigint") {
+      if (supportsRawJSON) return JSON.rawJSON(val.toString());
+
+      return val.toString() + "n";
+    }
+
+    return val;
+  };
+
+  const rootProcessed = prepareVal({ }, "", rootValue);
+
+  if (isUnstringifiable(rootProcessed)) {
+    return undefined;
+  }
+
+  const isRootPrimitive =
+    rootProcessed === null || typeof rootProcessed !== "object";
+  const isRootNativeRawJSON = isRawJSON(rootProcessed);
+
+  if (isRootPrimitive || isRootNativeRawJSON) {
+    return originalStringify(rootProcessed);
+  }
+
+  /**
+   * Creates an iterative traversal stack frame for an object or array.
+   *
+   * @param {object|Array} parent Parent container.
+   * @param {string} key Property key or array index in parent.
+   * @param {object|Array} val Current container value.
+   * @returns {object} Stack frame descriptor.
+   */
+  const createStackNode = (parent, key, val) => {
+    const isArray = Array.isArray(val);
+
+    return {
+      parent,
+      key,
+      val,
+      isArray,
+      length: isArray ? val.length : 0,
+      keys: isArray ? null : Object.keys(val),
+      index: 0,
+      first: true,
+    };
+  };
+
+  const chunks = [];
+
+  const stack = [createStackNode({ "": rootProcessed }, "", rootProcessed)];
+
+  const visited = new WeakSet([rootProcessed]);
+
+  while (stack.length > 0) {
+    const node = stack[stack.length - 1];
+
+    if (node.index === 0) {
+      chunks.push(node.isArray ? "[" : "{");
+    }
+
+    let isDone = false;
+
+    if (node.isArray) {
+      if (node.index < node.length) {
+        if (!node.first) chunks.push(",");
+
+        const childRaw = node.val[node.index];
+        const childVal = prepareVal(node.val, String(node.index), childRaw);
+
+        if (isUnstringifiable(childVal)) {
+          chunks.push("null");
+          node.first = false;
+          node.index++;
+        } else {
+          const isComplexObject =
+            childVal !== null && typeof childVal === "object";
+          const isNativeRaw = isRawJSON(childVal);
+
+          if (isComplexObject && !isNativeRaw) {
+            if (visited.has(childVal)) {
+              throw new TypeError("Converting circular structure to JSON");
+            }
+
+            visited.add(childVal);
+
+            stack.push(createStackNode(node.val, String(node.index), childVal));
+
+            node.first = false;
+            node.index++;
+          } else {
+            chunks.push(originalStringify(childVal));
+            node.first = false;
+            node.index++;
+          }
+        }
+      } else {
+        isDone = true;
+      }
+    } else {
+      while (node.index < node.keys.length) {
+        const k = node.keys[node.index++];
+
+        const isFilteredOutByArray = propertyList && !propertyList.has(k);
+
+        if (isFilteredOutByArray) continue;
+
+        const childRaw = node.val[k];
+        const childVal = prepareVal(node.val, k, childRaw);
+
+        if (isUnstringifiable(childVal)) continue;
+
+        if (!node.first) chunks.push(",");
+
+        {
+          chunks.push(originalStringify(k) + ":");
+        }
+
+        const isComplexObject =
+          childVal !== null && typeof childVal === "object";
+        const isNativeRaw = isRawJSON(childVal);
+
+        if (isComplexObject && !isNativeRaw) {
+          if (visited.has(childVal)) {
+            throw new TypeError("Converting circular structure to JSON");
+          }
+
+          visited.add(childVal);
+
+          stack.push(createStackNode(node.val, k, childVal));
+
+          node.first = false;
+
+          break; // Stop current loop level to process the newly pushed stack node
+        } else {
+          chunks.push(originalStringify(childVal));
+          node.first = false;
+        }
+      }
+
+      const isNodeFullyProcessed =
+        node.index >= node.keys.length && stack[stack.length - 1] === node;
+
+      if (isNodeFullyProcessed) {
+        isDone = true;
+      }
+    }
+
+    if (isDone) {
+
+      if (!node.first && space) ;
+
+      chunks.push(node.isArray ? "]" : "}");
+      visited.delete(node.val);
+      stack.pop();
+    }
+  }
+
+  return chunks.join("");
+};
+
+/**
+ * Builds a native JSON.stringify replacer callback that filters object keys by allowlist,
+ * invokes custom replacers on original values, marks noise strings, and maps BigInts.
+ *
+ * @param {Replacer | Array<string | number> | null | undefined} replacer User replacer function or property allowlist.
+ * @param {(val: bigint) => any} mapBigInt Mapper converting BigInt values to JSON.rawJSON or suffixed strings.
+ * @param {boolean} markNoise Whether to append an extra `"n"` to noise strings for fallback unescaping.
+ * @returns {(this: any, key: string, val: any) => any} Replacer callback for native JSON.stringify.
+ */
+const createStringifyReplacer = (replacer, mapBigInt, markNoise) => {
+  const propertyList = Array.isArray(replacer)
+    ? new Set(replacer.map(String))
+    : null;
+  let isTopLevel = true;
+
+  return function (key, val) {
+    const isPlainHolderObject =
+      typeof this === "object" && this !== null && !Array.isArray(this);
+    const isFilteredKey =
+      !isTopLevel &&
+      propertyList !== null &&
+      isPlainHolderObject &&
+      !propertyList.has(String(key));
+
+    isTopLevel = false;
+    if (isFilteredKey) return undefined;
+
+    if (markNoise && typeof val === "string" && noiseValue.test(val)) {
+      return val + "n";
+    }
+
+    if (typeof val === "bigint") {
+      return mapBigInt(val);
+    }
+
+    return val;
+  };
+};
+
+/**
+ * Converts a JavaScript value to a JSON string.
+ *
+ * Supports serialization of BigInt values using two strategies:
+ * 1. Custom format "123n" → "123" (universal fallback)
+ * 2. Native JSON.rawJSON() (Node.js 22+, fastest) when available
+ *
+ * All other values are serialized exactly like native JSON.stringify().
+ *
+ * @param {*} value The value to convert to a JSON string.
+ * @param {Replacer | Array<string | number> | null} [replacer]
+ * A function that alters the behavior of the stringification process,
+ * or an array of strings/numbers to indicate properties to exclude.
+ * @param {string | number} [space]
+ * A string or number to specify indentation or pretty-printing.
+ * @returns {string} The JSON string representation.
+ */
+const JSONStringify = (value, replacer, space) => {
+  try {
+    const supportsRawJSON = "rawJSON" in JSON;
+
+    if (supportsRawJSON) {
+      return originalStringify(
+        value,
+        createStringifyReplacer(
+          replacer,
+          (val) => JSON.rawJSON(val.toString()),
+          false,
+        ),
+        space,
+      );
+    }
+
+    // `0n` is falsy but must go through the BigInt path
+    if (!value && typeof value !== "bigint") {
+      return originalStringify(value, replacer, space);
+    }
+
+    const convertedToCustomJSON = originalStringify(
+      value,
+      createStringifyReplacer(replacer, (val) => val.toString() + "n", true),
+      space,
+    );
+
+    if (convertedToCustomJSON === undefined) return undefined;
+
+    const processedJSON = convertedToCustomJSON.replace(
+      bigIntsStringify,
+      "$1$2$3",
+    ); // Delete one "n" off the end of every BigInt value
+
+    return processedJSON.replace(noiseStringify, "$1$2$3"); // Remove one "n" off the end of every noisy string
+  } catch (error) {
+    if (error instanceof RangeError) {
+      const convertedJSON = stringifyIteratively(value, replacer);
+
+      if (convertedJSON === undefined) return undefined;
+
+      const supportsRawJSON = "rawJSON" in JSON;
+
+      if (supportsRawJSON) return convertedJSON;
+
+      const processedJSON = convertedJSON.replace(bigIntsStringify, "$1$2$3");
+
+      return processedJSON.replace(noiseStringify, "$1$2$3");
+    }
+
+    throw error;
+  }
+};
+
+const featureCache = new Map();
+
+/**
+ * Detects if the current JSON.parse implementation supports the context.source feature.
+ *
+ * Uses toString() fingerprinting to cache results and automatically detect runtime
+ * replacements of JSON.parse (polyfills, mocks, etc.).
+ *
+ * @returns {boolean} true if context.source is supported, false otherwise.
+ */
+const isContextSourceSupported = () => {
+  const parseFingerprint = JSON.parse.toString();
+
+  if (featureCache.has(parseFingerprint)) {
+    return featureCache.get(parseFingerprint);
+  }
+
+  try {
+    const result = JSON.parse(
+      "1",
+      (_, __, context) => !!context?.source && context.source === "1",
+    );
+    featureCache.set(parseFingerprint, result);
+
+    return result;
+  } catch {
+    featureCache.set(parseFingerprint, false);
+
+    return false;
+  }
+};
+
+/**
+ * Reviver function that converts custom-format BigInt strings back to BigInt values.
+ * Also handles "noise" strings that accidentally match the BigInt format.
+ *
+ * @param {string | number | undefined} key The object key.
+ * @param {*} value The value being parsed.
+ * @param {object} [context] Parse context (if supported by JSON.parse).
+ * @param {Reviver} [userReviver] User's custom reviver function.
+ * @returns {any} The transformed value.
+ */
+const convertMarkedBigIntsReviver = function (
+  key,
+  value,
+  context,
+  userReviver,
+) {
+  value = decodeMarkedString(value);
+
+  return applyUserReviver(userReviver, this, key, value, context);
+};
+
+/**
+ * Fast JSON.parse implementation (~2x faster than classic fallback).
+ * Uses JSON.parse's context.source feature to detect integers and convert
+ * large numbers directly to BigInt without string manipulation.
+ *
+ * Does not support legacy custom format from v1 of this library.
+ *
+ * @param {string} text JSON string to parse.
+ * @param {Reviver} [reviver] Transform function to apply to each value.
+ * @returns {any} Parsed JavaScript value.
+ */
+const JSONParseV2 = (text, reviver) => {
+  return JSON.parse(text, function (key, value, context) {
+    const isNumber = typeof value === "number";
+    const isBigNumber =
+      isNumber &&
+      (value > Number.MAX_SAFE_INTEGER || value < Number.MIN_SAFE_INTEGER);
+    const hasSource =
+      context !== undefined && typeof context.source === "string";
+    const isIntSource = hasSource && intRegex.test(context.source);
+    const isBigInt = isBigNumber && isIntSource;
+
+    if (isBigInt) value = BigInt(context.source);
+
+    return applyUserReviver(reviver, this, key, value, context);
+  });
+};
+
+const MAX_INT = Number.MAX_SAFE_INTEGER.toString();
+const MAX_DIGITS = MAX_INT.length;
+const stringsOrLargeNumbers =
+  /"(?:[^"\\]|\\.)*"|-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?/g;
+const noiseValueWithQuotes = /^"-?\d+n+"$/; // Noise - strings that match the custom format before being converted to it
+const jsonWhitespace = new Set([" ", "\t", "\r", "\n"]);
+
+/**
+ * Checks whether the next non-whitespace character starting at `startIndex` is `:`.
+ *
+ * @param {string} text Full JSON string.
+ * @param {number} startIndex Offset immediately after the matched string token.
+ * @returns {boolean} True if `:` follows optional JSON whitespace.
+ */
+const isFollowedByColon = (text, startIndex) => {
+  let index = startIndex;
+
+  while (jsonWhitespace.has(text[index])) {
+    index++;
+  }
+
+  return text[index] === ":";
+};
+
+/**
+ * Iteratively traverses the parsed object bottom-up (post-order),
+ * emulating the native JSON.parse reviver behavior.
+ * This avoids Call Stack overflows (RangeError) on deeply nested structures.
+ *
+ * @param {any} parsed The natively parsed JSON object.
+ * @param {Reviver} [userReviver] User's custom reviver function.
+ * @returns {any} The fully processed object.
+ */
+const applyReviverIteratively = (parsed, userReviver) => {
+  const rootHolder = { "": parsed };
+  const stack = [{ parent: rootHolder, key: "", visited: false }];
+
+  while (stack.length > 0) {
+    const node = stack[stack.length - 1];
+
+    if (!node.visited) {
+      node.visited = true;
+
+      const value = node.parent[node.key];
+      const isComplexObject = value !== null && typeof value === "object";
+
+      if (isComplexObject) {
+        const keys = Object.keys(value);
+
+        for (let i = keys.length - 1; i >= 0; i--) {
+          stack.push({ parent: value, key: keys[i], visited: false });
+        }
+      }
+    } else {
+      const { parent, key } = node;
+      let value = decodeMarkedString(parent[key]);
+
+      value = applyUserReviver(userReviver, parent, key, value);
+
+      const isDeleted = value === undefined;
+
+      if (isDeleted) {
+        Reflect.deleteProperty(parent, key);
+      } else {
+        Reflect.defineProperty(parent, key, {
+          value,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      }
+
+      stack.pop();
+    }
+  }
+
+  return rootHolder[""];
+};
+
+/**
+ * Pre-processes the JSON string to mark large numbers with an 'n' suffix.
+ *
+ * @param {string} text The raw JSON string.
+ * @returns {string} The serialized string with marked BigInts.
+ */
+const serializeBigInts = (text) => {
+  return text.replace(
+    stringsOrLargeNumbers,
+    (match, digits, fractional, exponential, offset) => {
+      const isString = match[0] === '"';
+      const isNoise = isString && noiseValueWithQuotes.test(match);
+
+      if (isNoise) {
+        const afterMatch = offset + match.length;
+        const isPropertyName = isFollowedByColon(text, afterMatch);
+
+        if (isPropertyName) return match;
+
+        return match.slice(0, -1) + 'n"'; // Mark noise values with additional "n" to offset the deletion of one "n" during the processing
+      }
+
+      const hasFractionalOrExponential = fractional || exponential;
+
+      // With a fixed number of digits, we can correctly use lexicographical comparison to do a numeric comparison
+      const isLessThanMaxSafeInt =
+        digits &&
+        (digits.length < MAX_DIGITS ||
+          (digits.length === MAX_DIGITS && digits <= MAX_INT));
+
+      const isStandardValue =
+        isString || hasFractionalOrExponential || isLessThanMaxSafeInt;
+
+      if (isStandardValue) return match;
+
+      return '"' + match + 'n"';
+    },
+  );
+};
+
+/**
+ * Wraps a reviver callback to record whether an exception originated inside user code.
+ *
+ * @param {Reviver | undefined} reviver User reviver callback.
+ * @param {() => void} onError Callback invoked if `reviver` throws.
+ * @returns {Reviver | undefined} Guarded reviver function or original non-function value.
+ */
+const createGuardedReviver = (reviver, onError) => {
+  return reviver;
+};
+
+/**
+ * Converts a JSON string into a JavaScript value.
+ *
+ * Supports parsing of large integers using two strategies:
+ * 1. Classic fallback: Marks large numbers with "123n" format, then converts to BigInt
+ * 2. Fast path (JSONParseV2): Uses context.source feature (~2x faster) when available
+ *
+ * All other JSON values are parsed exactly like native JSON.parse().
+ *
+ * @param {string} text A valid JSON string.
+ * @param {Reviver} [reviver]
+ * A function that transforms the results. This function is called for each member
+ * of the object. If a member contains nested objects, the nested objects are
+ * transformed before the parent object is.
+ * @returns {any} The parsed JavaScript value.
+ * @throws {SyntaxError} If text is not valid JSON.
+ */
+const JSONParse = (text, reviver) => {
+  // Native JSON.parse coerces non-string input via toString, so delegate to it
+  if (typeof text !== "string" || !text) return originalParse(text, reviver);
+  const guardedReviver = createGuardedReviver(reviver);
+
+  try {
+    if (isContextSourceSupported()) return JSONParseV2(text, guardedReviver); // Shortcut to a faster (2x) and simpler version
+
+    // Find and mark big numbers with "n"
+    const serializedData = serializeBigInts(text);
+
+    return originalParse(serializedData, function (key, value, context) {
+      return convertMarkedBigIntsReviver.call(
+        this,
+        key,
+        value,
+        context,
+        guardedReviver,
+      );
+    });
+  } catch (error) {
+    if (error instanceof RangeError && true) {
+      const serializedData = serializeBigInts(text);
+      const parsed = originalParse(serializedData);
+
+      return applyReviverIteratively(parsed, reviver);
+    }
+
+    throw error;
+  }
+};
 
 class RequestError extends Error {
   name;
@@ -31227,7 +31993,7 @@ class RequestError extends Error {
 // pkg/dist-src/index.js
 
 // pkg/dist-src/version.js
-var VERSION$5 = "10.0.7";
+var VERSION$5 = "10.0.19";
 
 // pkg/dist-src/defaults.js
 var defaults_default = {
@@ -31255,7 +32021,7 @@ async function fetchWrapper(requestOptions) {
   }
   const log = requestOptions.request?.log || console;
   const parseSuccessResponseBody = requestOptions.request?.parseSuccessResponseBody !== false;
-  const body = isPlainObject$1(requestOptions.body) || Array.isArray(requestOptions.body) ? JSON.stringify(requestOptions.body) : requestOptions.body;
+  const body = isPlainObject$1(requestOptions.body) || Array.isArray(requestOptions.body) ? JSONStringify(requestOptions.body) : requestOptions.body;
   const requestHeaders = Object.fromEntries(
     Object.entries(requestOptions.headers).map(([name, value]) => [
       name,
@@ -31298,10 +32064,7 @@ async function fetchWrapper(requestOptions) {
   }
   const status = fetchResponse.status;
   const url = fetchResponse.url;
-  const responseHeaders = {};
-  for (const [key, value] of fetchResponse.headers) {
-    responseHeaders[key] = value;
-  }
+  const responseHeaders = Object.fromEntries(fetchResponse.headers);
   const octokitResponse = {
     url,
     status,
@@ -31349,16 +32112,19 @@ async function getResponseData(response) {
   if (!contentType) {
     return response.text().catch(noop$2);
   }
-  const mimetype = fastContentTypeParseExports.safeParse(contentType);
+  const mimetype = parse(contentType);
   if (isJSONResponse(mimetype)) {
     let text = "";
     try {
       text = await response.text();
-      return JSON.parse(text);
+      return JSONParse(text);
     } catch (err) {
       return text;
     }
-  } else if (mimetype.type.startsWith("text/") || mimetype.parameters.charset?.toLowerCase() === "utf-8") {
+  } else if (mimetype.type.startsWith("text/") || // `application/octet-stream` is the canonical "arbitrary binary" type
+  // (RFC 2046) and must never be decoded as text, even when the response
+  // carries a (misleading) `charset=utf-8` parameter — see #751.
+  mimetype.parameters.charset?.toLowerCase() === "utf-8" && mimetype.type !== "application/octet-stream") {
     return response.text().catch(noop$2);
   } else {
     return response.arrayBuffer().catch(
@@ -31368,7 +32134,7 @@ async function getResponseData(response) {
   }
 }
 function isJSONResponse(mimetype) {
-  return mimetype.type === "application/json" || mimetype.type === "application/scim+json";
+  return mimetype.type === "application/json" || mimetype.type === "application/graphql-response+json" || mimetype.type === "application/scim+json";
 }
 function toErrorMessage(data) {
   if (typeof data === "string") {
@@ -31377,11 +32143,12 @@ function toErrorMessage(data) {
   if (data instanceof ArrayBuffer) {
     return "Unknown error";
   }
-  if ("message" in data) {
-    const suffix = "documentation_url" in data ? ` - ${data.documentation_url}` : "";
-    return Array.isArray(data.errors) ? `${data.message}: ${data.errors.map((v) => JSON.stringify(v)).join(", ")}${suffix}` : `${data.message}${suffix}`;
+  if (typeof data === "object" && data !== null && "message" in data) {
+    const objectData = data;
+    const suffix = "documentation_url" in objectData ? ` - ${objectData.documentation_url}` : "";
+    return Array.isArray(objectData.errors) ? `${objectData.message}: ${objectData.errors.map((v) => JSONStringify(v)).join(", ")}${suffix}` : `${objectData.message}${suffix}`;
   }
-  return `Unknown error: ${JSON.stringify(data)}`;
+  return `Unknown error: ${JSONStringify(data)}`;
 }
 
 // pkg/dist-src/with-defaults.js
@@ -31436,6 +32203,9 @@ var GraphqlResponseError = class extends Error {
       Error.captureStackTrace(this, this.constructor);
     }
   }
+  request;
+  headers;
+  response;
   name = "GraphqlResponseError";
   errors;
   data;
@@ -31530,6 +32300,7 @@ function withCustomRequest(customRequest) {
     url: "/graphql"
   });
 }
+/* v8 ignore if -- @preserve */
 
 // pkg/dist-src/is-jwt.js
 var b64url = "(?:[a-zA-Z0-9_-]+)";
@@ -31584,7 +32355,7 @@ var createTokenAuth = function createTokenAuth2(token) {
   });
 };
 
-const VERSION$3 = "7.0.6";
+const VERSION$3 = "7.0.8";
 
 const noop$1 = () => {
 };
@@ -34338,6 +35109,10 @@ let uuid4 = function () {
     return '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, (c) => (+c ^ (randomByte() & (15 >> (+c / 4)))).toString(16));
 };
 
+// JSON parsers can include credentials or model output in the original error and its cause.
+function redactedSyntaxError(message) {
+    return new SyntaxError(message);
+}
 function isAbortError(err) {
     return (typeof err === 'object' &&
         err !== null &&
@@ -34376,6 +35151,16 @@ const castToError = (err) => {
 
 class OpenAIError extends Error {
 }
+function serializeError(value) {
+    try {
+        return JSON.stringify(value);
+    }
+    catch {
+        // A deeply nested response can exceed the serializer's stack. Keep the
+        // original payload on APIError.error even when it cannot be formatted.
+        return 'Could not serialize the provider error';
+    }
+}
 class APIError extends OpenAIError {
     constructor(status, error, message, headers) {
         super(`${APIError.makeMessage(status, error, message)}`);
@@ -34392,9 +35177,9 @@ class APIError extends OpenAIError {
         const msg = error?.message
             ? typeof error.message === 'string'
                 ? error.message
-                : JSON.stringify(error.message)
+                : serializeError(error.message)
             : error
-                ? JSON.stringify(error)
+                ? serializeError(error)
                 : message;
         if (status && msg) {
             return `${status} ${msg}`;
@@ -34731,7 +35516,7 @@ function makeReadableStream(...args) {
     }
     return new ReadableStream(...args);
 }
-function ReadableStreamFrom(iterable) {
+function ReadableStreamFrom(iterable, strategy) {
     let iter = Symbol.asyncIterator in iterable ? iterable[Symbol.asyncIterator]() : iterable[Symbol.iterator]();
     return makeReadableStream({
         start() { },
@@ -34747,7 +35532,7 @@ function ReadableStreamFrom(iterable) {
         async cancel() {
             await iter.return?.();
         },
-    });
+    }, strategy);
 }
 /**
  * Most browsers don't yet have async iterable support for ReadableStream,
@@ -34818,7 +35603,7 @@ function decodeUTF8(bytes) {
         ((decoder = new globalThis.TextDecoder()), (decodeUTF8_ = decoder.decode.bind(decoder))))(bytes);
 }
 
-var _LineDecoder_instances, _LineDecoder_buffer, _LineDecoder_start, _LineDecoder_end, _LineDecoder_searchIndex, _LineDecoder_skipLeadingLF, _LineDecoder_append;
+var _LineDecoder_instances, _LineDecoder_buffer, _LineDecoder_start, _LineDecoder_end, _LineDecoder_searchIndex, _LineDecoder_skipLeadingLF, _LineDecoder_decodeBuffered, _LineDecoder_append;
 /** Maximum backing-buffer capacity retained when completed lines leave little active data. */
 const MAX_RETAINED_BUFFER_BYTES = 64 * 1024;
 /**
@@ -34859,15 +35644,12 @@ class LineDecoder {
             return [];
         }
         let binaryChunk;
-        if (chunk instanceof ArrayBuffer) {
-            binaryChunk = new Uint8Array(chunk);
-            // oxlint-disable-next-line anti-slop/no-runtime-typeof -- The line decoder accepts both text and binary chunks and must select the matching decoding path.
-        }
-        else if (typeof chunk === 'string') {
+        // oxlint-disable-next-line anti-slop/no-runtime-typeof -- The line decoder accepts both text and binary chunks and must select the matching decoding path.
+        if (typeof chunk === 'string') {
             binaryChunk = encodeUTF8(chunk);
         }
         else {
-            binaryChunk = chunk;
+            binaryChunk = ArrayBuffer.isView(chunk) ? chunk : new Uint8Array(chunk);
         }
         if (binaryChunk.length === 0) {
             return [];
@@ -34881,47 +35663,18 @@ class LineDecoder {
                 return [];
             }
         }
-        __classPrivateFieldGet(this, _LineDecoder_instances, "m", _LineDecoder_append).call(this, binaryChunk);
-        const lines = [];
-        let patternIndex;
-        while ((patternIndex = findNewlineIndex(__classPrivateFieldGet(this, _LineDecoder_buffer, "f"), __classPrivateFieldGet(this, _LineDecoder_searchIndex, "f"), __classPrivateFieldGet(this, _LineDecoder_end, "f"))) != null) {
-            const line = decodeUTF8(__classPrivateFieldGet(this, _LineDecoder_buffer, "f").subarray(__classPrivateFieldGet(this, _LineDecoder_start, "f"), patternIndex.preceding));
-            lines.push(line);
-            __classPrivateFieldSet(this, _LineDecoder_start, patternIndex.index);
-            if (patternIndex.carriage) {
-                if (__classPrivateFieldGet(this, _LineDecoder_start, "f") < __classPrivateFieldGet(this, _LineDecoder_end, "f") && __classPrivateFieldGet(this, _LineDecoder_buffer, "f")[__classPrivateFieldGet(this, _LineDecoder_start, "f")] === 0x0a) {
-                    __classPrivateFieldSet(this, _LineDecoder_start, __classPrivateFieldGet(this, _LineDecoder_start, "f") + 1);
-                }
-                else if (__classPrivateFieldGet(this, _LineDecoder_start, "f") === __classPrivateFieldGet(this, _LineDecoder_end, "f")) {
-                    __classPrivateFieldSet(this, _LineDecoder_skipLeadingLF, true);
-                }
-            }
-            __classPrivateFieldSet(this, _LineDecoder_searchIndex, __classPrivateFieldGet(this, _LineDecoder_start, "f"));
+        // Decode a single line (optionally followed by a blank line) once. Splitting
+        // a whole record can keep a large data field alive through a short event name.
+        const { length } = binaryChunk;
+        if (__classPrivateFieldGet(this, _LineDecoder_start, "f") === __classPrivateFieldGet(this, _LineDecoder_end, "f") &&
+            length <= MAX_RETAINED_BUFFER_BYTES &&
+            binaryChunk[length - 1] === 0x0a &&
+            binaryChunk.indexOf(0x0a, 0) >= length - 2 &&
+            !binaryChunk.includes(0x0d, 0)) {
+            const text = decodeUTF8(binaryChunk);
+            return text.endsWith('\n\n') ? [text.slice(0, -2), ''] : [text.slice(0, -1)];
         }
-        __classPrivateFieldSet(this, _LineDecoder_searchIndex, __classPrivateFieldGet(this, _LineDecoder_end, "f"));
-        if (__classPrivateFieldGet(this, _LineDecoder_start, "f") === __classPrivateFieldGet(this, _LineDecoder_end, "f")) {
-            __classPrivateFieldSet(this, _LineDecoder_start, 0);
-            __classPrivateFieldSet(this, _LineDecoder_end, 0);
-            __classPrivateFieldSet(this, _LineDecoder_searchIndex, 0);
-            if (__classPrivateFieldGet(this, _LineDecoder_buffer, "f").length > MAX_RETAINED_BUFFER_BYTES) {
-                __classPrivateFieldSet(this, _LineDecoder_buffer, new Uint8Array());
-            }
-        }
-        else if (lines.length > 0 && __classPrivateFieldGet(this, _LineDecoder_buffer, "f").length > MAX_RETAINED_BUFFER_BYTES) {
-            const length = __classPrivateFieldGet(this, _LineDecoder_end, "f") - __classPrivateFieldGet(this, _LineDecoder_start, "f");
-            if (length <= MAX_RETAINED_BUFFER_BYTES || __classPrivateFieldGet(this, _LineDecoder_buffer, "f").length > length * 4) {
-                const capacity = length <= MAX_RETAINED_BUFFER_BYTES
-                    ? Math.min(Math.max(length * 2, 256), MAX_RETAINED_BUFFER_BYTES)
-                    : length * 2;
-                const buffer = new Uint8Array(capacity);
-                buffer.set(__classPrivateFieldGet(this, _LineDecoder_buffer, "f").subarray(__classPrivateFieldGet(this, _LineDecoder_start, "f"), __classPrivateFieldGet(this, _LineDecoder_end, "f")));
-                __classPrivateFieldSet(this, _LineDecoder_buffer, buffer);
-                __classPrivateFieldSet(this, _LineDecoder_start, 0);
-                __classPrivateFieldSet(this, _LineDecoder_end, length);
-                __classPrivateFieldSet(this, _LineDecoder_searchIndex, length);
-            }
-        }
-        return lines;
+        return __classPrivateFieldGet(this, _LineDecoder_instances, "m", _LineDecoder_decodeBuffered).call(this, binaryChunk);
     }
     /** Emits the remaining unterminated line, or returns an empty array when idle. */
     flush() {
@@ -34932,7 +35685,49 @@ class LineDecoder {
         return this.decode('\n');
     }
 }
-_LineDecoder_buffer = new WeakMap(), _LineDecoder_start = new WeakMap(), _LineDecoder_end = new WeakMap(), _LineDecoder_searchIndex = new WeakMap(), _LineDecoder_skipLeadingLF = new WeakMap(), _LineDecoder_instances = new WeakSet(), _LineDecoder_append = function _LineDecoder_append(chunk) {
+_LineDecoder_buffer = new WeakMap(), _LineDecoder_start = new WeakMap(), _LineDecoder_end = new WeakMap(), _LineDecoder_searchIndex = new WeakMap(), _LineDecoder_skipLeadingLF = new WeakMap(), _LineDecoder_instances = new WeakSet(), _LineDecoder_decodeBuffered = function _LineDecoder_decodeBuffered(binaryChunk) {
+    __classPrivateFieldGet(this, _LineDecoder_instances, "m", _LineDecoder_append).call(this, binaryChunk);
+    const lines = [];
+    let patternIndex;
+    while ((patternIndex = findNewlineIndex(__classPrivateFieldGet(this, _LineDecoder_buffer, "f"), __classPrivateFieldGet(this, _LineDecoder_searchIndex, "f"), __classPrivateFieldGet(this, _LineDecoder_end, "f"))) != null) {
+        const line = decodeUTF8(__classPrivateFieldGet(this, _LineDecoder_buffer, "f").subarray(__classPrivateFieldGet(this, _LineDecoder_start, "f"), patternIndex.preceding));
+        lines.push(line);
+        __classPrivateFieldSet(this, _LineDecoder_start, patternIndex.index);
+        if (patternIndex.carriage) {
+            if (__classPrivateFieldGet(this, _LineDecoder_start, "f") < __classPrivateFieldGet(this, _LineDecoder_end, "f") && __classPrivateFieldGet(this, _LineDecoder_buffer, "f")[__classPrivateFieldGet(this, _LineDecoder_start, "f")] === 0x0a) {
+                __classPrivateFieldSet(this, _LineDecoder_start, __classPrivateFieldGet(this, _LineDecoder_start, "f") + 1);
+            }
+            else if (__classPrivateFieldGet(this, _LineDecoder_start, "f") === __classPrivateFieldGet(this, _LineDecoder_end, "f")) {
+                __classPrivateFieldSet(this, _LineDecoder_skipLeadingLF, true);
+            }
+        }
+        __classPrivateFieldSet(this, _LineDecoder_searchIndex, __classPrivateFieldGet(this, _LineDecoder_start, "f"));
+    }
+    __classPrivateFieldSet(this, _LineDecoder_searchIndex, __classPrivateFieldGet(this, _LineDecoder_end, "f"));
+    if (__classPrivateFieldGet(this, _LineDecoder_start, "f") === __classPrivateFieldGet(this, _LineDecoder_end, "f")) {
+        __classPrivateFieldSet(this, _LineDecoder_start, 0);
+        __classPrivateFieldSet(this, _LineDecoder_end, 0);
+        __classPrivateFieldSet(this, _LineDecoder_searchIndex, 0);
+        if (__classPrivateFieldGet(this, _LineDecoder_buffer, "f").length > MAX_RETAINED_BUFFER_BYTES) {
+            __classPrivateFieldSet(this, _LineDecoder_buffer, new Uint8Array());
+        }
+    }
+    else if (lines.length > 0 && __classPrivateFieldGet(this, _LineDecoder_buffer, "f").length > MAX_RETAINED_BUFFER_BYTES) {
+        const length = __classPrivateFieldGet(this, _LineDecoder_end, "f") - __classPrivateFieldGet(this, _LineDecoder_start, "f");
+        if (length <= MAX_RETAINED_BUFFER_BYTES || __classPrivateFieldGet(this, _LineDecoder_buffer, "f").length > length * 4) {
+            const capacity = length <= MAX_RETAINED_BUFFER_BYTES
+                ? Math.min(Math.max(length * 2, 256), MAX_RETAINED_BUFFER_BYTES)
+                : length * 2;
+            const buffer = new Uint8Array(capacity);
+            buffer.set(__classPrivateFieldGet(this, _LineDecoder_buffer, "f").subarray(__classPrivateFieldGet(this, _LineDecoder_start, "f"), __classPrivateFieldGet(this, _LineDecoder_end, "f")));
+            __classPrivateFieldSet(this, _LineDecoder_buffer, buffer);
+            __classPrivateFieldSet(this, _LineDecoder_start, 0);
+            __classPrivateFieldSet(this, _LineDecoder_end, length);
+            __classPrivateFieldSet(this, _LineDecoder_searchIndex, length);
+        }
+    }
+    return lines;
+}, _LineDecoder_append = function _LineDecoder_append(chunk) {
     if (__classPrivateFieldGet(this, _LineDecoder_end, "f") + chunk.length > __classPrivateFieldGet(this, _LineDecoder_buffer, "f").length) {
         const length = __classPrivateFieldGet(this, _LineDecoder_end, "f") - __classPrivateFieldGet(this, _LineDecoder_start, "f");
         if (__classPrivateFieldGet(this, _LineDecoder_start, "f") >= __classPrivateFieldGet(this, _LineDecoder_buffer, "f").length / 2 && length + chunk.length <= __classPrivateFieldGet(this, _LineDecoder_buffer, "f").length) {
@@ -35010,6 +35805,36 @@ function lineEndingLength(buffer, index) {
     return 0;
 }
 
+// The SSE reader can abort its controller for cleanup without a caller stop.
+const sseReaderAborts = new WeakMap();
+function checkSSEAbort(signal, caller, userAbortError) {
+    if (!signal?.aborted) {
+        return;
+    }
+    const cause = caller.aborted ? undefined : sseReaderAborts.get(signal);
+    if (cause === 'done') {
+        return;
+    }
+    if (cause === 'interrupted') {
+        throw new APIConnectionError({ message: 'Response stream interrupted.' });
+    }
+    throw userAbortError();
+}
+/** Only undecorated SDK JSON decoders produce exclusively enumerable, cloneable wire data. */
+const jsonStreams = new WeakSet();
+// Only native SDK streams can apply a synchronous transform in their SSE parser.
+// Keep the iterator factory private to the stream's lifetime and off its public API.
+const mappedSSEIterators = new WeakMap();
+// A custom iterator may need return() to unblock next(). An async generator
+// queues return() behind that read, so tee must close the underlying source.
+// The client and Stream can come from different CommonJS and ESM copies.
+const teeSourcesKey = Symbol.for('openai.node.teeSources.v1');
+const registry = Object.getOwnPropertyDescriptor(globalThis, teeSourcesKey);
+const teeSources = registry?.value instanceof WeakMap ? registry.value : new WeakMap();
+if (!registry && Object.isExtensible(globalThis)) {
+    Object.defineProperty(globalThis, teeSourcesKey, { value: teeSources });
+}
+
 const levelNumbers = {
     off: 0,
     error: 200,
@@ -35076,6 +35901,10 @@ const sensitiveQueryNames = new Set([
     'password',
     'clientsecret',
     'signingsecret',
+    'sig',
+    'signature',
+    'xgoogsignature',
+    'xgoogcredential',
     'xamzsecuritytoken',
     'xamzsignature',
     'xamzcredential',
@@ -35158,9 +35987,6 @@ function createStreamTeeQueue() {
     let head = 0;
     let canceled = false;
     return {
-        get length() {
-            return entries.length - head;
-        },
         get canceled() {
             return canceled;
         },
@@ -35214,85 +36040,63 @@ class Stream {
      * Decodes an SSE response into parsed JSON events.
      *
      * The resulting stream can be consumed only once, ignores events after `[DONE]`, and
-     * surfaces API error payloads as `APIError` instances. When
+     * surfaces API error payloads as `APIError` instances in the default `legacy` mode.
+     * In `events` mode, every parsed JSON payload remains a stream item. When
      * `synthesizeEventData` is enabled, each item also includes its SSE event name.
+     * Custom factories that wrap this method should forward the optional fifth
+     * argument to preserve the selected delivery mode.
      */
-    static fromSSEResponse(response, controller, client, synthesizeEventData) {
+    static fromSSEResponse(response, controller, client, synthesizeEventData, streamMode = 'legacy') {
         let consumed = false;
         const logger = client ? loggerFor(client) : console;
-        async function* iterator() {
+        function claim() {
             if (consumed) {
                 throw new OpenAIError('Cannot iterate over a consumed stream, use `.tee()` to split the stream.');
             }
             consumed = true;
-            let done = false;
-            let receivedCompletionSentinel = false;
-            const messages = _iterSSEMessages(response, controller);
-            const closeMessages = messages.return.bind(messages);
-            messages.return = (value) => {
-                // Abort before nested iterator cleanup can wait on the response body's cancellation.
-                if (!receivedCompletionSentinel) {
-                    controller.abort();
-                }
-                return closeMessages(value);
-            };
-            try {
-                for await (const sse of messages) {
-                    if (sse.data === '[DONE]') {
-                        receivedCompletionSentinel = true;
-                        break;
-                    }
-                    if (sse.event === null || !sse.event.startsWith('thread.')) {
-                        let data;
-                        try {
-                            data = JSON.parse(sse.data);
-                        }
-                        catch {
-                            logger.error(`Could not parse message into JSON:`);
-                            logger.error(`From chunk:`);
-                            throw new SyntaxError('Error reading response: malformed server-sent event JSON.');
-                        }
-                        if (sse.event === 'error') {
-                            throw new APIError(undefined, data?.error ?? data, undefined, response.headers);
-                        }
-                        if (data && data.error) {
-                            throw new APIError(undefined, data.error, undefined, response.headers);
-                        }
-                        yield synthesizeEventData ? { event: sse.event, data } : data;
-                    }
-                    else {
-                        let data;
-                        try {
-                            data = JSON.parse(sse.data);
-                        }
-                        catch {
-                            logger.error(`Could not parse message into JSON:`);
-                            logger.error(`From chunk:`);
-                            throw new SyntaxError('Error reading response: malformed server-sent event JSON.');
-                        }
-                        // SAFETY: Named SSE events use the public stream's event/data envelope; Item is the caller-selected API event contract.
-                        yield { event: sse.event, data };
-                    }
-                }
-                done = true;
-            }
-            catch (e) {
-                // Abort errors and cleanup failures after the completion sentinel are non-fatal.
-                if (receivedCompletionSentinel ||
-                    isTransportAbortError(e) ||
-                    (controller.signal.aborted && e === controller.signal.reason)) {
-                    return;
-                }
-                throw e;
-            }
-            finally {
-                // If the user `break`s, abort the ongoing request.
-                if (!done) {
-                    controller.abort();
-                }
-            }
+            return undefined;
         }
-        return new Stream(iterator, controller, client);
+        function parse(sse) {
+            let data;
+            try {
+                data = JSON.parse(sse.data);
+            }
+            catch {
+                logger.error(`Could not parse message into JSON:`);
+                logger.error(`From chunk:`);
+                throw redactedSyntaxError('Error reading response: malformed server-sent event JSON.');
+            }
+            if (streamMode === 'legacy') {
+                if (sse.event?.startsWith('thread.')) {
+                    // SAFETY: Named SSE events use the public stream's event/data envelope; Item is the caller-selected API event contract.
+                    return { event: sse.event, data };
+                }
+                if (sse.event === 'error') {
+                    throw new APIError(undefined, data?.error ?? data, undefined, response.headers);
+                }
+                if (data && data.error) {
+                    throw new APIError(undefined, data.error, undefined, response.headers);
+                }
+            }
+            return synthesizeEventData ? { event: sse.event, data } : data;
+        }
+        const stream = new Stream(() => iterateSSE(response, controller, parse, claim), controller, client);
+        jsonStreams.add(stream);
+        mappedSSEIterators.set(stream, (start, transform, fallback) => {
+            if (start !== defaultStreamIterator) {
+                return fallback();
+            }
+            // A beta helper can install an iterator even after a caller obtains
+            // one. Honor the decoration at the first next(), before claiming the body.
+            function startMapped() {
+                if (!mappedSSEIterators.has(stream)) {
+                    return fallback();
+                }
+                return claim();
+            }
+            return iterateSSE(response, controller, (event) => transform(parse(event)), startMapped, 'mapped');
+        });
+        return stream;
     }
     /**
      * Generates a Stream from a newline-separated ReadableStream
@@ -35365,7 +36169,7 @@ class Stream {
                         }
                         catch (error) {
                             if (error instanceof SyntaxError) {
-                                throw new SyntaxError('Error reading response: malformed newline-delimited JSON.');
+                                throw redactedSyntaxError('Error reading response: malformed newline-delimited JSON.');
                             }
                             throw error;
                         }
@@ -35388,11 +36192,21 @@ class Stream {
                 }
             }
         }
-        return new Stream(iterator, controller, client);
+        const stream = new Stream(iterator, controller, client);
+        jsonStreams.add(stream);
+        return stream;
     }
     /** Starts consuming this stream; attempting to consume it again throws. */
     [(_Stream_client = new WeakMap(), _Stream_isTeeBranch = new WeakMap(), _Stream_instances = new WeakSet(), Symbol.asyncIterator)]() {
         return this.iterator();
+    }
+    /** Beta-only iterator decoration for Agents helpers, preserving custom stream identity.
+     * @internal
+     */
+    __betaTransformIterator(transform) {
+        this.iterator = transform(this.iterator.bind(this));
+        jsonStreams.delete(this);
+        mappedSSEIterators.delete(this);
     }
     /**
      * Splits the stream into two streams which can be
@@ -35408,24 +36222,35 @@ class Stream {
         const { controller } = this;
         const left = createStreamTeeQueue();
         const right = createStreamTeeQueue();
-        const iterator = this.iterator();
+        const iterator = this[Symbol.asyncIterator]();
+        const source = teeSources.get(iterator)?.() ?? iterator;
         const teeIterator = (queue) => ({
             next: () => {
                 if (queue.canceled) {
                     return Promise.resolve({ value: undefined, done: true });
                 }
-                if (queue.length === 0) {
-                    const result = iterator.next();
-                    left.enqueue(result);
-                    right.enqueue(result);
+                const buffered = queue.dequeue();
+                if (buffered) {
+                    return buffered;
                 }
-                return queue.dequeue();
+                // A synchronous pull can call the sibling's next(). Reserve its place
+                // before starting the read, while still starting the read synchronously.
+                let result;
+                const shared = Promise.resolve().then(() => result);
+                (queue === left ? right : left).enqueue(shared);
+                try {
+                    result = iterator.next();
+                }
+                catch (error) {
+                    result = Promise.reject(error);
+                }
+                return shared;
             },
             return: async () => {
                 if (!queue.canceled) {
                     queue.cancel();
                     if (left.canceled && right.canceled) {
-                        await __classPrivateFieldGet(this, _Stream_instances, "m", _Stream_cancelIterator).call(this, iterator, controller);
+                        await __classPrivateFieldGet(this, _Stream_instances, "m", _Stream_cancelIterator).call(this, source, controller);
                     }
                 }
                 return { value: undefined, done: true };
@@ -35485,7 +36310,19 @@ _Stream_cancelIterator = async function _Stream_cancelIterator(iterator, control
         await Reflect.apply(returnMethod, iterator, []);
     }
 };
-function createAbortableSSESource(body, signal) {
+const { [Symbol.asyncIterator]: defaultStreamIterator } = Stream.prototype;
+// A wrapped read or cancellation can stay pending after abort. Keep its
+// handlers outside the request scope so it cannot retain the stream.
+const ignoreCancellationError = () => undefined;
+async function forwardResult(pending, resolve, reject) {
+    try {
+        resolve(await pending);
+    }
+    catch (error) {
+        reject(error);
+    }
+}
+function createAbortableSSESource(body, signal, beforeReturn) {
     const reader = typeof body.getReader === 'function' ? body.getReader() : undefined;
     const source = reader
         ? {
@@ -35494,14 +36331,18 @@ function createAbortableSSESource(body, signal) {
         }
         : ReadableStreamToAsyncIterable(body)[Symbol.asyncIterator]();
     const ended = { value: undefined, done: true };
+    const ready = { value: { bytes: undefined }, done: false };
     let closed = false;
     let canceled = false;
     let cancellation;
     let interrupt;
-    const waitForAbort = () => 
+    // Settle one promise from either the transport or abort. A separate abort
+    // promise and Promise.race would allocate several promises per fragment.
+    const interruptible = (pending, onAbort) => 
     // oxlint-disable-next-line promise/avoid-new -- AbortSignal callbacks need a portable Promise bridge.
-    new Promise((resolve) => {
-        interrupt = resolve;
+    new Promise((resolve, reject) => {
+        interrupt = () => resolve(onAbort);
+        void forwardResult(pending, resolve, reject);
     });
     const cancel = () => {
         if (canceled || closed) {
@@ -35514,12 +36355,18 @@ function createAbortableSSESource(body, signal) {
         catch (error) {
             cancellation = Promise.reject(error);
         }
-        cancellation.catch(() => undefined);
+        cancellation.catch(ignoreCancellationError);
         return cancellation;
     };
     const abort = () => {
         queueMicrotask(() => {
-            interrupt?.();
+            const resume = interrupt;
+            if (resume) {
+                // Preserve the ordering of competing transport failures. Cancellation
+                // had one promise reaction before abort won the race. A read had two
+                // because it also mapped abort to the end-of-stream result.
+                queueMicrotask(canceled ? resume : () => queueMicrotask(resume));
+            }
             cancel();
         });
     };
@@ -35528,36 +36375,26 @@ function createAbortableSSESource(body, signal) {
             if (signal.aborted) {
                 return ended;
             }
-            const aborted = waitForAbort().then(() => ended);
+            // Even a native reader can have an instrumented read or cancel method.
+            // Interrupt the read independently, before inspecting a custom result.
             try {
-                const result = await Promise.race([source.next(), aborted]);
-                if (signal.aborted) {
+                const result = await interruptible(source.next(), ended);
+                if (signal.aborted || result.done) {
                     return ended;
                 }
-                if (result.done) {
-                    closed = true;
-                    return ended;
-                }
-                return { value: result.value, done: false };
-            }
-            catch (error) {
-                if (signal.aborted && (isAbortError(error) || error === signal.reason)) {
-                    return ended;
-                }
-                throw error;
+                ready.value.bytes = result.value;
+                return ready;
             }
             finally {
                 interrupt = undefined;
             }
         },
         async return() {
+            beforeReturn();
             const pending = cancel();
             if (pending && !signal.aborted) {
-                const aborted = waitForAbort();
                 try {
-                    if (!signal.aborted) {
-                        await Promise.race([pending, aborted]);
-                    }
+                    await interruptible(pending, undefined);
                 }
                 finally {
                     interrupt = undefined;
@@ -35571,6 +36408,9 @@ function createAbortableSSESource(body, signal) {
     };
     return {
         iterator,
+        finish() {
+            closed = true;
+        },
         start() {
             signal.addEventListener('abort', abort, { once: true });
             if (signal.aborted) {
@@ -35610,13 +36450,7 @@ function createAbortableSSESource(body, signal) {
         },
     };
 }
-/**
- * Decodes complete SSE records from a response and aborts when its body is absent.
- * Complete events are decoded on demand without imposing a line or event size limit.
- *
- * @yields {ServerSentEvent} Each decoded server-sent event in wire order.
- */
-async function* _iterSSEMessages(response, controller) {
+function requireSSEBody(response, controller) {
     if (!response.body) {
         controller.abort();
         // SAFETY: navigator is optional across SDK runtimes; this compatibility branch checks its presence before identifying React Native.
@@ -35626,85 +36460,182 @@ async function* _iterSSEMessages(response, controller) {
         }
         throw new OpenAIError(`Attempted to iterate over a response with no body`);
     }
-    const sseDecoder = new SSEDecoder();
-    const lineDecoder = new LineDecoder();
+    return response.body;
+}
+// Parse a record in the same turn that decodes it. Only parsed streams own the
+// request and treat [DONE] as a sentinel. Raw consumers receive every record.
+async function* iterateSSE(response, controller, project, claim, delivery) {
+    const override = claim?.();
+    if (override) {
+        // Delegation can turn a rejected return value into another pull.
+        for await (const item of override) {
+            yield item;
+        }
+        return;
+    }
+    const sseDecoder = new SSEDecoder(claim === undefined);
     const { signal } = controller;
-    const source = createAbortableSSESource(response.body, signal);
-    let failed = false;
+    const chunks = createSSEChunkDecoder(signal);
+    let sentinel = false;
+    let completed = false;
+    let yielding = false;
+    function abortIfIncomplete() {
+        if (claim && !sentinel && !completed && !signal.aborted) {
+            controller.abort();
+        }
+    }
+    function atEnd(sse) {
+        sentinel = claim !== undefined && sse.data === '[DONE]';
+        return sentinel;
+    }
+    function deliver(event) {
+        const item = project(event);
+        yielding = true;
+        return item;
+    }
+    function handleError(error) {
+        // Throwing into the outer mapper must reject even for AbortError. Only
+        // cancellation from the transport should end a mapped stream silently.
+        if (delivery === 'mapped' && yielding) {
+            throw error;
+        }
+        if (sentinel) {
+            // Cancellation failed after [DONE]. Preserve the final event and abort the request.
+            if (!signal.aborted) {
+                sseReaderAborts.set(signal, 'done');
+            }
+            controller.abort();
+            return;
+        }
+        if (signal.aborted && error === signal.reason) {
+            return;
+        }
+        const aborted = claim ? isTransportAbortError(error) : signal.aborted && isAbortError(error);
+        if (!aborted) {
+            throw error;
+        }
+        if (claim && !signal.aborted) {
+            sseReaderAborts.set(signal, 'interrupted');
+        }
+    }
     try {
-        source.start();
-        for await (const sseChunk of iterSSEChunks(source.iterator)) {
+        const body = requireSSEBody(response, controller);
+        const source = createAbortableSSESource(body, signal, abortIfIncomplete);
+        let failed = false;
+        try {
+            source.start();
+            for await (const read of source.iterator) {
+                for (let lines = chunks.decode(read); lines; lines = chunks.next()) {
+                    if (signal.aborted) {
+                        return;
+                    }
+                    const single = sseDecoder.singleDataEvent(lines);
+                    if (single) {
+                        if (atEnd(single)) {
+                            return;
+                        }
+                        yield deliver(single);
+                        yielding = false;
+                        continue;
+                    }
+                    for (const line of lines) {
+                        if (signal.aborted) {
+                            return;
+                        }
+                        const sse = sseDecoder.decode(line);
+                        if (sse) {
+                            if (atEnd(sse)) {
+                                return;
+                            }
+                            yield deliver(sse);
+                            yielding = false;
+                        }
+                    }
+                }
+            }
             if (signal.aborted) {
                 return;
             }
-            for (const line of lineDecoder.decode(sseChunk)) {
+            source.finish();
+            // A final blank line delivers a pending event when the server omitted it.
+            for (const line of [...chunks.flush(), '']) {
                 if (signal.aborted) {
                     return;
                 }
                 const sse = sseDecoder.decode(line);
                 if (sse) {
-                    yield sse;
+                    if (atEnd(sse)) {
+                        return;
+                    }
+                    yield deliver(sse);
+                    yielding = false;
                 }
             }
         }
-        if (signal.aborted) {
-            return;
-        }
-        for (const line of lineDecoder.flush()) {
-            if (signal.aborted) {
-                return;
-            }
-            const sse = sseDecoder.decode(line);
-            if (sse) {
-                yield sse;
-            }
-        }
-        // Servers sometimes omit the trailing blank line that normally
-        // terminates the last event. Flush any in-progress event exactly once.
-        if (signal.aborted) {
-            return;
-        }
-        const pending = sseDecoder.flush();
-        if (pending) {
-            yield pending;
-        }
-    }
-    catch (error) {
-        failed = true;
-        if (!signal.aborted || (!isAbortError(error) && error !== signal.reason)) {
+        catch (error) {
+            failed = true;
             throw error;
         }
+        finally {
+            await source.cleanup(failed);
+        }
+        completed = true;
+    }
+    catch (error) {
+        handleError(error);
     }
     finally {
-        await source.cleanup(failed);
+        abortIfIncomplete();
     }
 }
 // A `\r\n\r\n` separator may retain up to three bytes from the previous chunk.
 const DOUBLE_NEWLINE_DELIMITER_MAX_OVERLAP_BYTES = 3;
-/**
- * Given an async iterable iterator, iterates over it and yields full
- * SSE chunks, i.e. yields when a double new-line is encountered.
- *
- * @yields {Uint8Array} A complete SSE chunk.
- */
-async function* iterSSEChunks(iterator) {
+function isSingleSSERecord(chunk) {
+    const { length } = chunk;
+    const last = chunk[length - 1];
+    if (last !== 0x0a && last !== 0x0d) {
+        return false;
+    }
+    // Native searches pay off on long lines. Only scan a fresh read this way.
+    // Repeatedly scanning the remaining bytes of a packed read can be quadratic.
+    if (length >= 4096 &&
+        last === 0x0a &&
+        chunk[length - 2] === 0x0a &&
+        chunk.indexOf(0x0a, 0) === length - 2 &&
+        !chunk.includes(0x0d, 0)) {
+        return true;
+    }
+    return findDoubleNewlineIndex(chunk) === length;
+}
+const SSE_BUFFER_BYTES = 64 * 1024;
+function resizeSSEBuffer(data, start, end, capacity) {
+    const next = new Uint8Array(capacity);
+    next.set(data.subarray(start, end));
+    return next;
+}
+// Split each read lazily so the consumer can stop before decoding the next record.
+function createSSEChunkDecoder(signal) {
+    const decoder = new LineDecoder();
     let data = new Uint8Array();
     let dataStart = 0;
     let dataEnd = 0;
     let searchStartIndex = 0;
-    for await (const chunk of iterator) {
-        if (chunk == null) {
-            continue;
+    function decode(read) {
+        const chunk = read.bytes;
+        read.bytes = undefined;
+        if (signal.aborted || chunk == null) {
+            return;
         }
         let binaryChunk;
-        if (chunk instanceof ArrayBuffer) {
-            binaryChunk = new Uint8Array(chunk);
-        }
-        else if (typeof chunk === 'string') {
+        if (typeof chunk === 'string') {
             binaryChunk = encodeUTF8(chunk);
         }
         else {
-            binaryChunk = chunk;
+            binaryChunk = ArrayBuffer.isView(chunk) ? chunk : new Uint8Array(chunk);
+        }
+        // The caller decodes a complete record synchronously before yielding to the consumer.
+        if (dataStart === dataEnd && isSingleSSERecord(binaryChunk)) {
+            return decoder.decode(binaryChunk);
         }
         if (dataEnd + binaryChunk.length > data.length) {
             const bufferedLength = dataEnd - dataStart;
@@ -35713,9 +36644,8 @@ async function* iterSSEChunks(iterator) {
                 data.copyWithin(0, dataStart, dataEnd);
             }
             else {
-                const newData = new Uint8Array(Math.max(data.length * 2, bufferedLength + binaryChunk.length));
-                newData.set(data.subarray(dataStart, dataEnd));
-                data = newData;
+                const capacity = Math.max(data.length * 2, bufferedLength + binaryChunk.length);
+                data = resizeSSEBuffer(data, dataStart, dataEnd, capacity);
             }
             searchStartIndex -= dataStart;
             dataStart = 0;
@@ -35723,24 +36653,74 @@ async function* iterSSEChunks(iterator) {
         }
         data.set(binaryChunk, dataEnd);
         dataEnd += binaryChunk.length;
-        let patternIndex;
-        while ((patternIndex = findDoubleNewlineIndex(data.subarray(searchStartIndex, dataEnd))) !== -1) {
-            patternIndex += searchStartIndex;
-            yield data.slice(dataStart, patternIndex);
-            dataStart = patternIndex;
-            searchStartIndex = dataStart;
+        return next();
+    }
+    function next() {
+        if (signal.aborted) {
+            return;
         }
-        searchStartIndex = Math.max(dataStart, dataEnd - DOUBLE_NEWLINE_DELIMITER_MAX_OVERLAP_BYTES);
+        // Most small fragments contain no line ending. Skip them without creating
+        // a view, leaving a possible delimiter at the end for the next read.
+        while (searchStartIndex < dataEnd) {
+            const byte = data[searchStartIndex];
+            if (byte === 0x0a || byte === 0x0d) {
+                break;
+            }
+            searchStartIndex += 1;
+        }
+        if (searchStartIndex === dataEnd) {
+            return;
+        }
+        const index = findDoubleNewlineIndex(data.subarray(searchStartIndex, dataEnd));
+        if (index === -1) {
+            searchStartIndex = Math.max(dataStart, dataEnd - DOUBLE_NEWLINE_DELIMITER_MAX_OVERLAP_BYTES);
+            return;
+        }
+        const end = searchStartIndex + index;
+        // Leave room to grow and avoid repeatedly moving a large packed tail.
+        const remaining = dataEnd - end;
+        const shrink = data.length > SSE_BUFFER_BYTES * 2 && remaining <= data.length / 4;
+        // A view is safe only if we retire the buffer before any further writes.
+        const lines = decoder.decode(shrink ? data.subarray(dataStart, end) : data.slice(dataStart, end));
+        dataStart = end;
+        if (shrink) {
+            data = resizeSSEBuffer(data, dataStart, dataEnd, Math.max(SSE_BUFFER_BYTES, remaining * 2));
+            dataStart = 0;
+            dataEnd = remaining;
+        }
+        searchStartIndex = dataStart;
+        return lines;
     }
-    if (dataEnd > dataStart) {
-        yield data.slice(dataStart, dataEnd);
-    }
+    return {
+        decode,
+        next,
+        flush() {
+            const trailing = dataEnd > dataStart ? decoder.decode(data.subarray(dataStart, dataEnd)) : [];
+            data = new Uint8Array();
+            return [...trailing, ...decoder.flush()];
+        },
+    };
 }
 class SSEDecoder {
-    constructor() {
+    constructor(keepRaw) {
         this.event = null;
+        this.keepRaw = keepRaw;
         this.data = [];
         this.chunks = [];
+    }
+    // A complete data-only record needs no field accumulator. A prior comment or
+    // unknown field still belongs to the next raw event, even across blank lines.
+    singleDataEvent(lines) {
+        const [line, end] = lines;
+        if (this.chunks.length ||
+            this.event !== null ||
+            this.data.length ||
+            lines.length !== 2 ||
+            end !== '' ||
+            !line?.startsWith('data:')) {
+            return;
+        }
+        return { event: null, data: line.slice(line[5] === ' ' ? 6 : 5), raw: [line] };
     }
     decode(line) {
         if (line.endsWith('\r')) {
@@ -35761,7 +36741,11 @@ class SSEDecoder {
             this.chunks = [];
             return sse;
         }
-        this.chunks.push(line);
+        // Parsed consumers never expose raw lines. Do not accumulate keepalives
+        // on a long-lived connection between data events.
+        if (this.keepRaw) {
+            this.chunks.push(line);
+        }
         if (line.startsWith(':')) {
             return null;
         }
@@ -35777,14 +36761,6 @@ class SSEDecoder {
             this.data.push(value);
         }
         return null;
-    }
-    /**
-     * Emits a pending event at EOF when the stream omitted the trailing blank
-     * line. Returns `null` when no event is in progress so a record that already
-     * ended with a blank line is not delivered twice.
-     */
-    flush() {
-        return this.decode('');
     }
 }
 function partition(str, delimiter) {
@@ -35804,9 +36780,9 @@ async function defaultParseResponse(client, props) {
             // Note: there is an invariant here that isn't represented in the type system
             // that if you set `stream: true` the response type must also be `Stream<T>`
             if (props.options.__streamClass) {
-                return props.options.__streamClass.fromSSEResponse(response, props.controller, client, props.options.__synthesizeEventData);
+                return props.options.__streamClass.fromSSEResponse(response, props.controller, client, props.options.__synthesizeEventData, props.options.__streamMode);
             }
-            return Stream.fromSSEResponse(response, props.controller, client, props.options.__synthesizeEventData);
+            return Stream.fromSSEResponse(response, props.controller, client, props.options.__synthesizeEventData, props.options.__streamMode);
         }
         // fetch refuses to read the body when the status code is 204.
         if (response.status === 204) {
@@ -35873,7 +36849,7 @@ function addRequestID(value, response) {
 }
 
 /** Version of the installed OpenAI SDK package. */
-const VERSION = '7.20.0'; // x-release-please-version
+const VERSION = '7.82.1'; // x-release-please-version
 
 const isRunningInBrowser = () => {
     return (
@@ -36030,6 +37006,14 @@ const getPlatformHeaders = () => {
     return (_platformHeaders ?? (_platformHeaders = getPlatformProperties()));
 };
 
+// Carry the request callback across asynchronous preparation without modifying
+// the caller's rejection (which can be frozen, shared, or a primitive).
+class RequestPreparationFailure {
+    constructor(cause, onCallFinished) {
+        this.cause = cause;
+        this.onCallFinished = onCallFinished;
+    }
+}
 const jsonRequestBodyObservers = new WeakMap();
 /** Observes values produced by the actual JSON request serializer without changing them. */
 function observeJSONRequestBody(body, observer) {
@@ -36106,6 +37090,7 @@ const hex_table = /* @__PURE__ */ (() => {
     return array;
 })();
 const limit = 1024;
+const needsEncoding = /[^a-zA-Z0-9._~-]/;
 const encode = (str, _defaultEncoder, charset, _kind, format) => {
     // This code was originally written by Brian White for the io.js core querystring library.
     // It has been adapted here for stricter adherence to RFC 3986
@@ -36121,6 +37106,10 @@ const encode = (str, _defaultEncoder, charset, _kind, format) => {
     }
     if (charset === 'iso-8859-1') {
         return escape(string).replace(/%u[0-9a-f]{4}/gi, ($0) => '%26%23' + Number.parseInt($0.slice(2), 16) + '%3B');
+    }
+    // Common keys and IDs are already RFC 3986 unreserved. Bound the extra scan on long values.
+    if (string.length <= 256 && !needsEncoding.test(string)) {
+        return string;
     }
     let out = '';
     for (let j = 0; j < string.length;) {
@@ -36197,9 +37186,7 @@ const array_prefix_generators = {
     indices(prefix, key) {
         return String(prefix) + '[' + key + ']';
     },
-    repeat(prefix) {
-        return String(prefix);
-    },
+    repeat: String,
 };
 const push_to_array = function push_to_array(arr, value_or_array) {
     Array.prototype.push.apply(arr, isArray(value_or_array) ? value_or_array : [value_or_array]);
@@ -36479,6 +37466,9 @@ const endpoints = new Map([
     ['us', 'https://us.api.openai.com/v1'],
     ['eu', 'https://eu.api.openai.com/v1'],
     ['ae', 'https://ae.api.openai.com/v1'],
+    ['au', 'https://au.api.openai.com/v1'],
+    ['in', 'https://in.api.openai.com/v1'],
+    ['jp', 'https://jp.api.openai.com/v1'],
 ]);
 /** Resolves an explicit residency selection before client options are inherited. */
 function resolveDataResidency(options) {
@@ -36490,7 +37480,7 @@ function resolveDataResidency(options) {
     }
     const endpoint = endpoints.get(options.dataResidency);
     if (endpoint === undefined) {
-        throw new OpenAIError('Invalid `dataResidency`; expected one of: global, us, eu, ae.');
+        throw new OpenAIError('Invalid `dataResidency`; expected one of: global, us, eu, ae, au, in, jp.');
     }
     return endpoint;
 }
@@ -36968,7 +37958,7 @@ class WorkloadIdentityAuth {
         });
         if (!response.ok) {
             const errorText = await response.text();
-            let body = undefined;
+            let body;
             try {
                 body = JSON.parse(errorText);
             }
@@ -37066,17 +38056,14 @@ function* iterateHeaders(headers) {
         if (typeof name !== 'string')
             throw new TypeError('expected header name to be a string');
         const values = isReadonlyArray(row[1]) ? row[1] : [row[1]];
-        let didClear = false;
+        let replace = shouldClear;
         for (const value of values) {
             if (value === undefined)
                 continue;
-            // Objects keys always overwrite older headers, they never append.
-            // Yield a null to clear the header before adding the new values.
-            if (shouldClear && !didClear) {
-                didClear = true;
-                yield [name, null];
-            }
-            yield [name, value];
+            // The first defined value of each object key replaces even a differently cased
+            // key in this layer. Subsequent values and repeated iterable entries append.
+            yield [name, value, replace];
+            replace = false;
         }
     }
 }
@@ -37084,18 +38071,19 @@ const buildHeaders = (newHeaders) => {
     const targetHeaders = new Headers();
     const nullHeaders = new Set();
     for (const headers of newHeaders) {
+        if (!headers)
+            continue;
         const seenHeaders = new Set();
-        for (const [name, value] of iterateHeaders(headers)) {
+        for (const [name, value, replace] of iterateHeaders(headers)) {
             if (!httpTokenHeaderName.test(name)) {
                 throw new TypeError(`Header name must be a valid HTTP token ["${name}"]`);
             }
             const lowerName = name.toLowerCase();
-            if (!seenHeaders.has(lowerName)) {
+            if (replace || value === null || !seenHeaders.has(lowerName)) {
                 targetHeaders.delete(lowerName);
                 seenHeaders.add(lowerName);
             }
             if (value === null) {
-                targetHeaders.delete(lowerName);
                 nullHeaders.add(lowerName);
             }
             else {
@@ -38168,7 +39156,9 @@ function makeFile(fileBits, fileName, options) {
  * Directory components separated by either `/` or `\\` are discarded unless an
  * explicitly supplied `name` or `filename` opts into preserving its path. Preserved
  * paths must be safe and relative, and use forward slashes. Paths inferred from URLs and filesystem streams
- * discard their directories.
+ * discard their directories. URL filenames decode valid UTF-8 percent escapes,
+ * except that ASCII control characters stay escaped for multipart compatibility.
+ * A basename stays encoded if decoding would introduce literal multipart escape sequences.
  */
 function getName(value, options) {
     if (typeof value !== 'object' || value === null) {
@@ -38182,7 +39172,8 @@ function getName(value, options) {
     const url = 'url' in value && value.url && String(value.url);
     if (url) {
         try {
-            return basename(new URL(url).pathname);
+            const filename = basename(new URL(url).pathname);
+            return filename === undefined ? undefined : basename(decodeURLFilename(filename));
         }
         catch {
             return basename(url);
@@ -38193,6 +39184,21 @@ function getName(value, options) {
 }
 function basename(value) {
     return value.split(/[\\/]/).pop() || undefined;
+}
+function decodeURLFilename(filename) {
+    try {
+        const decodedFilename = decodeURIComponent(filename);
+        // Fetch multipart receivers interpret these spellings as CR, LF, or a quote.
+        if (/%(?:0[AD]|22)/i.test(decodedFilename)) {
+            return filename;
+        }
+        // oxlint-disable-next-line no-control-regex -- Multipart parsers reject unescaped ASCII controls in filenames.
+        return decodedFilename.replace(/[\u0000-\u001F\u007F]/gu, encodeURIComponent);
+    }
+    catch {
+        // A malformed escape leaves the original URL segment usable as a filename.
+        return filename;
+    }
 }
 function normalizeFilenamePath(value) {
     const normalized = value.replace(/\\/g, '/');
@@ -38223,12 +39229,17 @@ const isAsyncIterable = (value) => value != null && typeof value === 'object' &&
  */
 const maybeMultipartFormRequestOptions = async (opts, fetch, formOptions) => {
     if (!hasUploadableValue(opts.body)) {
-        return opts;
+        // Retain endpoint-specific filename policy if an upload is added before serialization.
+        return opts.__metadata?.['finalizeMultipart'] === true && formOptions?.stripFilenames === false
+            ? { ...opts, __metadata: { ...opts.__metadata, preserveMultipartFilenames: true } }
+            : opts;
     }
-    if (hasStreamingUploadableValue(opts.body)) {
-        return createStreamingFormRequestOptions(opts, formOptions);
-    }
-    return { ...opts, body: await createForm(opts.body, fetch, formOptions) };
+    // Already encoded uploads retain their eager capture semantics. Only requests
+    // that were still ordinary objects need a second classification before sending.
+    const finalizedOptions = opts.__metadata?.['finalizeMultipart'] === true
+        ? { ...opts, __metadata: { ...opts.__metadata, finalizeMultipart: false } }
+        : opts;
+    return await prepareMultipart(finalizedOptions, fetch, formOptions);
 };
 /**
  * Encodes a request body as multipart form data even when no file is present.
@@ -38236,12 +39247,22 @@ const maybeMultipartFormRequestOptions = async (opts, fetch, formOptions) => {
  * Streaming uploads produce a lazy multipart `ReadableStream` and an explicit
  * boundary header; other values are materialized into platform `FormData`.
  */
-const multipartFormRequestOptions = async (opts, fetch, formOptions) => {
-    if (hasStreamingUploadableValue(opts.body)) {
-        return createStreamingFormRequestOptions(opts, formOptions);
+const multipartFormRequestOptions = (opts, fetch, formOptions) => prepareMultipart(opts, fetch, formOptions);
+async function prepareMultipart(opts, fetch, formOptions) {
+    const { onCallFinished } = opts;
+    try {
+        if (hasStreamingUploadableValue(opts.body)) {
+            return createStreamingFormRequestOptions(opts, formOptions);
+        }
+        return { ...opts, body: await createForm(opts.body, fetch, formOptions) };
     }
-    return { ...opts, body: await createForm(opts.body, fetch, formOptions) };
-};
+    catch (error) {
+        if (onCallFinished) {
+            throw new RequestPreparationFailure(error, onCallFinished);
+        }
+        throw error;
+    }
+}
 const supportsFormDataMap = /* @__PURE__ */ new WeakMap();
 /**
  * node-fetch doesn't support the global FormData object in recent node versions. Instead of sending
@@ -38361,14 +39382,50 @@ const snapshotPreservedUploadEntries = (entries, filenames) => {
     }
     return snapshot;
 };
+// Streaming multipart bodies remain visible to preparation hooks, but their fields
+// and response discriminator are captured together at request construction.
+const streamingFormFinalizers = new WeakMap();
+const finalizeStreamingFormRequestOptions = (opts) => {
+    if (typeof opts.body !== 'object' || opts.body === null) {
+        return;
+    }
+    // The client also finalizes JSON stream selection here, after preparation can replace the body.
+    const observe = opts.__metadata?.['observeResponseParser'];
+    if (typeof observe === 'function') {
+        observe(opts.body);
+    }
+    const finalize = streamingFormFinalizers.get(opts.body);
+    if (finalize) {
+        opts.stream = finalize();
+        streamingFormFinalizers.delete(opts.body);
+    }
+};
 const createStreamingFormRequestOptions = (opts, options = {}) => {
     const entries = iterateFormEntries(opts.body);
     const preservedFilenames = options.stripFilenames === false ? new WeakMap() : undefined;
-    const multipartEntries = preservedFilenames
+    let multipartEntries = preservedFilenames
         ? snapshotPreservedUploadEntries(entries, preservedFilenames)
         : entries;
     const boundary = `openai-${Math.random().toString(36).slice(2)}`;
-    const body = ReadableStreamFrom(iterateMultipartBody(multipartEntries, boundary, options, preservedFilenames));
+    async function* multipartBody() {
+        yield* iterateMultipartBody(multipartEntries, boundary, options, preservedFilenames);
+    }
+    // Do not prefetch multipart entries before request preparation has finished.
+    const body = ReadableStreamFrom(multipartBody(), opts.__metadata?.['streamFromBody'] === true ? { highWaterMark: 0 } : undefined);
+    const originalBody = opts.body;
+    if (opts.__metadata?.['streamFromBody'] === true &&
+        typeof originalBody === 'object' &&
+        originalBody !== null) {
+        streamingFormFinalizers.set(body, () => {
+            const capturedBody = { ...originalBody };
+            const capturedEntries = iterateFormEntries(capturedBody);
+            multipartEntries = preservedFilenames
+                ? snapshotPreservedUploadEntries(capturedEntries, preservedFilenames)
+                : capturedEntries;
+            const stream = Object.getOwnPropertyDescriptor(capturedBody, 'stream')?.value;
+            return stream === true || stream === 'true';
+        });
+    }
     return {
         ...opts,
         body,
@@ -38774,48 +39831,52 @@ const createPathTagFunction = (pathEncoder = encodeURIPath) => function path(sta
 const path = /* @__PURE__ */ createPathTagFunction(encodeURIPath);
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$R = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
+const queryPositionKeys = [
     'headers',
     'maxRetries',
-    'stream',
+    'onRetry',
+    'onCallFinished',
     'timeout',
-    'httpAgent',
-    'fetchOptions',
     'signal',
     'idempotencyKey',
+    'query',
+];
+const explicitKeys = [
+    'method',
+    'path',
+    'body',
+    'stream',
+    'httpAgent',
+    'fetchOptions',
     'defaultBaseURL',
     '__metadata',
     '__binaryRequest',
     '__binaryResponse',
     '__streamClass',
+    '__streamMode',
     '__security',
     '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$R(value, queryKeys, options) {
+];
+const allowedKeys = new Set(queryPositionKeys);
+const requestKeys = new Set([...queryPositionKeys, ...explicitKeys]);
+function normalizeRequestOptionsForQuery(value, queryKeys, options) {
     if (typeof value !== 'object' || value === null)
         return undefined;
     // Optional never fields can still be explicitly undefined unless consumers
     // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
     const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
     const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$R.has(key) && !queryKeys.includes(key));
+    const requestOnly = keys.some((key) => requestKeys.has(key) && !queryKeys.includes(key));
     if (!requestOnly)
         return undefined;
     // Declared query fields, including stream, must use the query argument.
     // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$R.has(key) || queryKeys.includes(key))) {
+    if (options !== undefined || keys.some((key) => !requestKeys.has(key) || queryKeys.includes(key))) {
         throw new TypeError('Query parameters and request options must be passed as separate arguments.');
     }
     // The query position must not gain authority to change the request destination
     // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
+    if (keys.some((key) => !allowedKeys.has(key))) {
         throw new TypeError('Pass transport overrides in the explicit request options argument.');
     }
     // Copy only the validated fields. Spreading value would reintroduce undefined
@@ -38826,18 +39887,24 @@ function normalizeRequestOptionsForQuery$R(value, queryKeys, options) {
         return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
     }));
 }
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 /**
  * Given a list of messages comprising a conversation, the model will return a response.
  */
 let Messages$1 = class Messages extends APIResource {
     list(completionID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$R(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList(path `/chat/completions/${completionID}/messages`, (CursorPage), { query, ...options, __security: { bearerAuth: true } });
+        return this._client.getAPIList(path `/chat/completions/${completionID}/messages`, (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 };
 
@@ -38891,7 +39958,7 @@ function parseResponseFormatContent(format, content) {
     }
     catch (error) {
         if (error instanceof SyntaxError) {
-            throw new SyntaxError('Error reading response: invalid structured output JSON.');
+            throw redactedSyntaxError('Error reading response: invalid structured output JSON.');
         }
         throw error;
     }
@@ -40110,6 +41177,7 @@ class EventStream {
         // references to `this` before the `super()` constructor call returns.
         setTimeout(() => {
             let failed = false;
+            // oxlint-disable-next-line promise/catch-or-return -- Executor errors go through #handleError; exceptions thrown by user listeners must remain observable.
             Promise.resolve()
                 .then(executor)
                 .catch((error) => {
@@ -40669,6 +41737,7 @@ _EventStream_connectedPromise = new WeakMap(), _EventStream_resolveConnectedProm
         const error = args[0];
         __classPrivateFieldSet(this, _EventStream_terminalFailure, __classPrivateFieldGet(this, _EventStream_terminalFailure, "f") ?? { kind: 'abort', error });
         if (!__classPrivateFieldGet(this, _EventStream_catchingPromiseCreated, "f") && !hasListeners) {
+            // oxlint-disable-next-line promise/catch-or-return -- Surface an unobserved stream error as an unhandled rejection.
             Promise.reject(error);
         }
         __classPrivateFieldGet(this, _EventStream_rejectConnectedPromise, "f").call(this, error);
@@ -40688,6 +41757,7 @@ _EventStream_connectedPromise = new WeakMap(), _EventStream_resolveConnectedProm
             // - await runner.done()
             // - await runner.finalChatCompletion()
             // - etc.
+            // oxlint-disable-next-line promise/catch-or-return -- Surface an unobserved stream error as an unhandled rejection.
             Promise.reject(error);
         }
         __classPrivateFieldGet(this, _EventStream_rejectConnectedPromise, "f").call(this, error);
@@ -41141,6 +42211,28 @@ _a$1 = AbstractChatCompletionRunner, _AbstractChatCompletionRunner_completionArr
             total.completion_tokens += usage.completion_tokens;
             total.prompt_tokens += usage.prompt_tokens;
             total.total_tokens += usage.total_tokens;
+            for (const key of ['completion_tokens_details', 'prompt_tokens_details']) {
+                const details = usage[key];
+                if (isObj(details)) {
+                    // SAFETY: Both token detail types contain only optional numeric counts.
+                    const totalDetails = (total[key] ?? (total[key] = {}));
+                    for (const name in details) {
+                        if (!hasOwn(details, name)) {
+                            continue;
+                        }
+                        const count = details[name];
+                        // oxlint-disable-next-line anti-slop/no-runtime-typeof -- API-compatible endpoints can return nonnumeric detail values despite the declared response type.
+                        if (typeof count === 'number') {
+                            Object.defineProperty(totalDetails, name, {
+                                value: (hasOwn(totalDetails, name) ? (totalDetails[name] ?? 0) : 0) + count,
+                                enumerable: true,
+                                configurable: true,
+                                writable: true,
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
     return total;
@@ -41444,6 +42536,45 @@ const _parseJSON = (jsonString, allow) => {
 };
 // using this function with malformed JSON is undefined behavior
 const partialParse = (input) => parseJSON(input, Allow.ALL ^ Allow.NUM);
+
+function normalizeChatCompletionChunk(chunk) {
+    if (!Array.isArray(chunk?.choices)) {
+        // SAFETY: This is an opaque provider record, with no choices to normalize.
+        // Preserve the existing SSE pass-through; the SDK does not validate these records.
+        return chunk;
+    }
+    return {
+        ...chunk,
+        choices: chunk.choices.map((choice) => ({ ...choice, finish_reason: choice.finish_reason ?? null })),
+    };
+}
+function normalizeChatCompletionStream(stream) {
+    const { [Symbol.asyncIterator]: start } = stream;
+    const iterator = start.bind(stream);
+    function fallback() {
+        let active;
+        const getSource = () => (active ?? (active = iterator()));
+        async function* normalizedChunks() {
+            const source = { [Symbol.asyncIterator]: getSource };
+            for await (const chunk of source) {
+                yield normalizeChatCompletionChunk(chunk);
+            }
+        }
+        // Share the same custom iterator for normalized reads and direct tee cancellation.
+        const chunks = normalizedChunks();
+        teeSources.set(chunks, getSource);
+        return chunks;
+    }
+    stream[Symbol.asyncIterator] = () => {
+        const mapped = mappedSSEIterators.get(stream);
+        if (!mapped) {
+            return fallback();
+        }
+        return mapped(start, normalizeChatCompletionChunk, fallback);
+    };
+    // SAFETY: The installed iterator normalizes every wire chunk before exposing it.
+    return stream;
+}
 
 var _ChatCompletionStream_instances, _ChatCompletionStream_params, _ChatCompletionStream_rejectsUnfinishedTurns, _ChatCompletionStream_audioDoneChoiceIndexes, _ChatCompletionStream_choiceEventStates, _ChatCompletionStream_currentChatCompletionSnapshot, _ChatCompletionStream_hasAutoParseableTool, _ChatCompletionStream_partialJSONParseBudget, _ChatCompletionStream_beginRequest, _ChatCompletionStream_getChoiceEventState, _ChatCompletionStream_addChunk, _ChatCompletionStream_emitToolCallDoneEvent, _ChatCompletionStream_emitContentDoneEvents, _ChatCompletionStream_validateStructuredSnapshots, _ChatCompletionStream_endRequest, _ChatCompletionStream_accumulateChatCompletion;
 // oxlint-disable-next-line anti-slop/no-unknown-returns -- Partial JSON may have any shape; callers validate or parse it against their response schema.
@@ -42323,9 +43454,7 @@ class ChatCompletionStream extends AbstractChatCompletionRunner {
         for await (const chunk of stream) {
             __classPrivateFieldGet(this, _ChatCompletionStream_instances, "m", _ChatCompletionStream_addChunk).call(this, chunk);
         }
-        if (stream.controller.signal?.aborted) {
-            throw this._userAbortError();
-        }
+        checkSSEAbort(stream.controller.signal, this.controller.signal, () => this._userAbortError());
         return this._addChatCompletion(__classPrivateFieldGet(this, _ChatCompletionStream_instances, "m", _ChatCompletionStream_endRequest).call(this));
     }
     async _fromReadableStream(readableStream, options) {
@@ -42354,7 +43483,7 @@ class ChatCompletionStream extends AbstractChatCompletionRunner {
                 this._addMessage(message.message);
                 continue;
             }
-            const chunk = item;
+            const chunk = normalizeChatCompletionChunk(item);
             if (chatId && chunk.id && chatId !== chunk.id) {
                 // A new request has been made.
                 this._addChatCompletion(__classPrivateFieldGet(this, _ChatCompletionStream_instances, "m", _ChatCompletionStream_endRequest).call(this));
@@ -42732,7 +43861,13 @@ class ChatCompletionStream extends AbstractChatCompletionRunner {
             }
             let choice = snapshot.choices[index];
             if (!choice) {
-                const newChoice = { finish_reason, index, message: {}, logprobs: null, ...other };
+                const newChoice = {
+                    finish_reason: finish_reason ?? null,
+                    index,
+                    message: {},
+                    logprobs: null,
+                    ...other,
+                };
                 snapshot.choices[index] = newChoice;
                 choice = newChoice;
             }
@@ -43203,57 +44338,8 @@ class ChatCompletionStreamingRunner extends ChatCompletionStream {
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$Q = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$Q(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$Q.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$Q.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
+function withBodyFinalization$c(options, finalization) {
+    return { ...options, __metadata: { ...options.__metadata, ...finalization } };
 }
 /**
  * Given a list of messages comprising a conversation, the model will return a response.
@@ -43264,16 +44350,16 @@ let Completions$1 = class Completions extends APIResource {
         this.messages = new Messages$1(this._client);
     }
     create(body, options) {
-        return this._client.post('/chat/completions', {
-            body,
-            ...options,
-            stream: body.stream ?? false,
-            __security: { bearerAuth: true },
-        });
+        return this._client
+            .post('/chat/completions', Promise.resolve(options).then((options) => withBodyFinalization$c({ body, ...options, stream: body.stream ?? false, __security: { bearerAuth: true } }, { streamFromBody: true })))
+            ._thenUnwrap((result, props) => props.options.stream
+            ? normalizeChatCompletionStream(result)
+            : result);
     }
     /**
-     * Get a stored chat completion. Only Chat Completions that have been created with
-     * the `store` parameter set to `true` will be returned.
+     * Get a chat completion stored with `store: true` or by default through your
+     * project's
+     * [API call logging setting](https://developers.openai.com/api/docs/guides/your-data#v1chatcompletions).
      *
      * @example
      * ```ts
@@ -43282,15 +44368,14 @@ let Completions$1 = class Completions extends APIResource {
      * ```
      */
     retrieve(completionID, options) {
-        return this._client.get(path `/chat/completions/${completionID}`, {
+        return this._client.get(path `/chat/completions/${completionID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
-     * Modify a stored chat completion. Only Chat Completions that have been created
-     * with the `store` parameter set to `true` can be modified. Currently, the only
-     * supported modification is to update the `metadata` field.
+     * Update the `metadata` field of a stored chat completion. This is the only field
+     * you can modify.
      *
      * @example
      * ```ts
@@ -43301,28 +44386,27 @@ let Completions$1 = class Completions extends APIResource {
      * ```
      */
     update(completionID, body, options) {
-        return this._client.post(path `/chat/completions/${completionID}`, {
+        return this._client.post(path `/chat/completions/${completionID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$Q(query, ['after', 'limit', 'metadata', 'model', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'metadata', 'model', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/chat/completions', (CursorPage), {
+        return this._client.getAPIList('/chat/completions', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
-     * Delete a stored chat completion. Only Chat Completions that have been created
-     * with the `store` parameter set to `true` can be deleted.
+     * Delete a stored chat completion.
      *
      * @example
      * ```ts
@@ -43331,10 +44415,10 @@ let Completions$1 = class Completions extends APIResource {
      * ```
      */
     delete(completionID, options) {
-        return this._client.delete(path `/chat/completions/${completionID}`, {
+        return this._client.delete(path `/chat/completions/${completionID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     parse(body, options) {
         validateInputTools(body.tools);
@@ -43370,58 +44454,6 @@ class Chat extends APIResource {
 Chat.Completions = Completions$1;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$P = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$P(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$P.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$P.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 class AdminAPIKeys extends APIResource {
     /**
      * Create an organization admin API key
@@ -43435,11 +44467,11 @@ class AdminAPIKeys extends APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/organization/admin_api_keys', {
+        return this._client.post('/organization/admin_api_keys', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Retrieve a single organization API key
@@ -43453,23 +44485,23 @@ class AdminAPIKeys extends APIResource {
      * ```
      */
     retrieve(keyID, options) {
-        return this._client.get(path `/organization/admin_api_keys/${keyID}`, {
+        return this._client.get(path `/organization/admin_api_keys/${keyID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$P(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/organization/admin_api_keys', (CursorPage), {
+        return this._client.getAPIList('/organization/admin_api_keys', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Delete an organization admin API key
@@ -43483,72 +44515,60 @@ class AdminAPIKeys extends APIResource {
      * ```
      */
     delete(keyID, options) {
-        return this._client.delete(path `/organization/admin_api_keys/${keyID}`, {
+        return this._client.delete(path `/organization/admin_api_keys/${keyID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$O = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$O(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$O.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$O.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
+class APIKeySettings extends APIResource {
+    /**
+     * Retrieve the organization policy for creating new project-attached keys.
+     *
+     * @example
+     * ```ts
+     * const organizationAPIKeySettings =
+     *   await client.admin.organization.apiKeySettings.retrieve();
+     * ```
+     */
+    retrieve(options) {
+        return this._client.get('/organization/api_key_settings', Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
+    /**
+     * Update which project-attached keys can be created. Requires organization.read
+     * and organization.write. Omitted key types retain their current policy.
+     *
+     * @example
+     * ```ts
+     * const organizationAPIKeySettings =
+     *   await client.admin.organization.apiKeySettings.update({
+     *     creation: {
+     *       user_owned_project_keys: { allowed: true },
+     *     },
+     *   });
+     * ```
+     */
+    update(body, options) {
+        return this._client.post('/organization/api_key_settings', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 /**
  * List user actions and configuration changes within this organization.
  */
 class AuditLogs extends APIResource {
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$O(query, [
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, [
             'actor_emails',
             'actor_ids',
             'after',
@@ -43560,72 +44580,20 @@ class AuditLogs extends APIResource {
             'resource_ids',
             'tenant_only',
         ], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/organization/audit_logs', (ConversationCursorPage), {
+        return this._client.getAPIList('/organization/audit_logs', (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$N = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$N(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$N.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$N.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 let Certificates$1 = class Certificates extends APIResource {
     /**
      * Upload a certificate to the organization. This does **not** automatically
@@ -43642,24 +44610,24 @@ let Certificates$1 = class Certificates extends APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/organization/certificates', {
+        return this._client.post('/organization/certificates', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     retrieve(certificateID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$N(query, ['include'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['include'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.get(path `/organization/certificates/${certificateID}`, {
+        return this._client.get(path `/organization/certificates/${certificateID}`, Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Modify a certificate. Note that only the name can be modified.
@@ -43673,20 +44641,24 @@ let Certificates$1 = class Certificates extends APIResource {
      * ```
      */
     update(certificateID, body, options) {
-        return this._client.post(path `/organization/certificates/${certificateID}`, {
+        return this._client.post(path `/organization/certificates/${certificateID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$N(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/organization/certificates', (ConversationCursorPage), { query, ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.getAPIList('/organization/certificates', (ConversationCursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
     /**
      * Delete a certificate from the organization.
@@ -43702,10 +44674,10 @@ let Certificates$1 = class Certificates extends APIResource {
      * ```
      */
     delete(certificateID, options) {
-        return this._client.delete(path `/organization/certificates/${certificateID}`, {
+        return this._client.delete(path `/organization/certificates/${certificateID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Activate certificates at the organization level.
@@ -43723,12 +44695,12 @@ let Certificates$1 = class Certificates extends APIResource {
      * ```
      */
     activate(body, options) {
-        return this._client.getAPIList('/organization/certificates/activate', (Page), {
+        return this._client.getAPIList('/organization/certificates/activate', (Page), Promise.resolve(options).then((options) => ({
             body,
             method: 'post',
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Deactivate certificates at the organization level.
@@ -43746,7 +44718,12 @@ let Certificates$1 = class Certificates extends APIResource {
      * ```
      */
     deactivate(body, options) {
-        return this._client.getAPIList('/organization/certificates/deactivate', (Page), { body, method: 'post', ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.getAPIList('/organization/certificates/deactivate', (Page), Promise.resolve(options).then((options) => ({
+            body,
+            method: 'post',
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
 };
 
@@ -43762,10 +44739,10 @@ let DataRetention$1 = class DataRetention extends APIResource {
      * ```
      */
     retrieve(options) {
-        return this._client.get('/organization/data_retention', {
+        return this._client.get('/organization/data_retention', Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Updates organization data retention controls.
@@ -43779,90 +44756,112 @@ let DataRetention$1 = class DataRetention extends APIResource {
      * ```
      */
     update(body, options) {
-        return this._client.post('/organization/data_retention', {
+        return this._client.post('/organization/data_retention', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 };
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$M = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$M(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$M.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$M.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
-class ExternalStorage extends APIResource {
+class ExternalKeys extends APIResource {
     /**
-     * Register one customer-managed external storage configuration.
+     * Add an external key config for an organization
      *
      * @example
      * ```ts
-     * const externalStorageConfiguration =
-     *   await client.admin.organization.externalStorage.create({
-     *     project_id: 'proj_123',
-     *     provider: {
-     *       bucket: 'bucket',
-     *       role_arn: 'role_arn',
-     *       type: 'aws',
-     *     },
+     * const externalKey =
+     *   await client.admin.organization.externalKeys.create({
+     *     external_id: 'external_id',
+     *     kms_arn: 'kms_arn',
+     *     name: 'name',
+     *     role_arn: 'arn:aws:iam::123456789012:role/example-role',
+     *     type: 'aws',
      *   });
      * ```
      */
     create(body, options) {
-        return this._client.post('/organization/external_storage', {
+        return this._client.post('/organization/external_keys', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
+    }
+    /**
+     * Retrieve a stored external key registration for the user's organization.
+     *
+     * @example
+     * ```ts
+     * const externalKey =
+     *   await client.admin.organization.externalKeys.retrieve(
+     *     'external_key_id',
+     *   );
+     * ```
+     */
+    retrieve(externalKeyID, options) {
+        return this._client.get(path `/organization/external_keys/${externalKeyID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    list(query = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'purpose'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList('/organization/external_keys', (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Delete an external key config for the user's organization
+     *
+     * @example
+     * ```ts
+     * const externalKey =
+     *   await client.admin.organization.externalKeys.delete(
+     *     'external_key_id',
+     *   );
+     * ```
+     */
+    delete(externalKeyID, options) {
+        return this._client.delete(path `/organization/external_keys/${externalKeyID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Validate an external key config for the user's organization
+     *
+     * @example
+     * ```ts
+     * const response =
+     *   await client.admin.organization.externalKeys.validate(
+     *     'external_key_id',
+     *   );
+     * ```
+     */
+    validate(externalKeyID, options) {
+        return this._client.post(path `/organization/external_keys/${externalKeyID}/validate`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+}
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+class ExternalStorage extends APIResource {
+    create(body, options) {
+        return this._client.post('/organization/external_storage', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
     /**
      * Get one customer-managed external storage configuration.
@@ -43876,22 +44875,29 @@ class ExternalStorage extends APIResource {
      * ```
      */
     retrieve(externalStorageID, options) {
-        return this._client.get(path `/organization/external_storage/${externalStorageID}`, {
+        return this._client.get(path `/organization/external_storage/${externalStorageID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$M(query, ['after', 'limit', 'order', 'project_id'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'project_id'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/organization/external_storage', (CursorPage), { query, ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.getAPIList('/organization/external_storage', (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
     /**
-     * Soft-delete one customer-managed external storage configuration.
+     * Disconnect a customer-managed external storage configuration. Removing the
+     * project's last configuration restores organization-default retention if
+     * customer-managed retention was active. Repeating a deletion also completes any
+     * interrupted retention update. Cloud storage is unchanged.
      *
      * @example
      * ```ts
@@ -43902,10 +44908,10 @@ class ExternalStorage extends APIResource {
      * ```
      */
     delete(externalStorageID, options) {
-        return this._client.delete(path `/organization/external_storage/${externalStorageID}`, {
+        return this._client.delete(path `/organization/external_storage/${externalStorageID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Validate one customer-managed external storage configuration.
@@ -43919,70 +44925,24 @@ class ExternalStorage extends APIResource {
      * ```
      */
     validate(externalStorageID, options) {
-        return this._client.post(path `/organization/external_storage/${externalStorageID}/validate`, {
+        return this._client.post(path `/organization/external_storage/${externalStorageID}/validate`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$L = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$L(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$L.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$L.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 class Invites extends APIResource {
     /**
      * Create an invite for a user to the organization. The invite must be accepted by
      * the user before they have access to the organization.
+     *
+     * Admin API keys currently cannot create invites with `role=owner`, even if the
+     * key has all permissions and was created by an organization owner. To invite an
+     * organization owner, use the
+     * [Members page](https://platform.openai.com/settings/organization/team) while
+     * signed in as an organization owner.
      *
      * @example
      * ```ts
@@ -43994,11 +44954,11 @@ class Invites extends APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/organization/invites', {
+        return this._client.post('/organization/invites', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Retrieves an invite.
@@ -44012,23 +44972,23 @@ class Invites extends APIResource {
      * ```
      */
     retrieve(inviteID, options) {
-        return this._client.get(path `/organization/invites/${inviteID}`, {
+        return this._client.get(path `/organization/invites/${inviteID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$L(query, ['after', 'limit'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/organization/invites', (ConversationCursorPage), {
+        return this._client.getAPIList('/organization/invites', (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Delete an invite. If the invite has already been accepted, it cannot be deleted.
@@ -44042,66 +45002,14 @@ class Invites extends APIResource {
      * ```
      */
     delete(inviteID, options) {
-        return this._client.delete(path `/organization/invites/${inviteID}`, {
+        return this._client.delete(path `/organization/invites/${inviteID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$K = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$K(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$K.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$K.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 let Roles$5 = class Roles extends APIResource {
     /**
      * Creates a custom role for the organization.
@@ -44115,11 +45023,11 @@ let Roles$5 = class Roles extends APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/organization/roles', {
+        return this._client.post('/organization/roles', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Retrieves an organization role.
@@ -44132,10 +45040,10 @@ let Roles$5 = class Roles extends APIResource {
      * ```
      */
     retrieve(roleID, options) {
-        return this._client.get(path `/organization/roles/${roleID}`, {
+        return this._client.get(path `/organization/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Updates an existing organization role.
@@ -44148,24 +45056,24 @@ let Roles$5 = class Roles extends APIResource {
      * ```
      */
     update(roleID, body, options) {
-        return this._client.post(path `/organization/roles/${roleID}`, {
+        return this._client.post(path `/organization/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$K(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/organization/roles', (NextCursorPage), {
+        return this._client.getAPIList('/organization/roles', (NextCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Deletes a custom role from the organization.
@@ -44178,66 +45086,53 @@ let Roles$5 = class Roles extends APIResource {
      * ```
      */
     delete(roleID, options) {
-        return this._client.delete(path `/organization/roles/${roleID}`, {
+        return this._client.delete(path `/organization/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 };
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$J = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$J(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$J.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$J.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
+let ServiceTierSettings$1 = class ServiceTierSettings extends APIResource {
+    /**
+     * Retrieve the enabled tiers for the organization bound to the Admin API key.
+     *
+     * @example
+     * ```ts
+     * const organizationServiceTierSettings =
+     *   await client.admin.organization.serviceTierSettings.retrieve();
+     * ```
+     */
+    retrieve(options) {
+        return this._client.get('/organization/service_tier_settings', Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
+    /**
+     * Choose which service tiers requests in this organization can use. Requires
+     * organization.read and organization.write. See
+     * [`service_tier` in the Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create).
+     *
+     * @example
+     * ```ts
+     * const organizationServiceTierSettings =
+     *   await client.admin.organization.serviceTierSettings.update(
+     *     { enabled_tiers: 'all' },
+     *   );
+     * ```
+     */
+    update(body, options) {
+        return this._client.post('/organization/service_tier_settings', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
+};
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 let SpendAlerts$1 = class SpendAlerts extends APIResource {
     /**
      * Creates an organization spend alert.
@@ -44257,11 +45152,11 @@ let SpendAlerts$1 = class SpendAlerts extends APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/organization/spend_alerts', {
+        return this._client.post('/organization/spend_alerts', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Retrieves an organization spend alert.
@@ -44275,10 +45170,10 @@ let SpendAlerts$1 = class SpendAlerts extends APIResource {
      * ```
      */
     retrieve(alertID, options) {
-        return this._client.get(path `/organization/spend_alerts/${alertID}`, {
+        return this._client.get(path `/organization/spend_alerts/${alertID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Updates an organization spend alert.
@@ -44301,20 +45196,24 @@ let SpendAlerts$1 = class SpendAlerts extends APIResource {
      * ```
      */
     update(alertID, body, options) {
-        return this._client.post(path `/organization/spend_alerts/${alertID}`, {
+        return this._client.post(path `/organization/spend_alerts/${alertID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$J(query, ['after', 'before', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/organization/spend_alerts', (ConversationCursorPage), { query, ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.getAPIList('/organization/spend_alerts', (ConversationCursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
     /**
      * Deletes an organization spend alert.
@@ -44328,10 +45227,10 @@ let SpendAlerts$1 = class SpendAlerts extends APIResource {
      * ```
      */
     delete(alertID, options) {
-        return this._client.delete(path `/organization/spend_alerts/${alertID}`, {
+        return this._client.delete(path `/organization/spend_alerts/${alertID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 };
 
@@ -44347,10 +45246,10 @@ let SpendLimit$1 = class SpendLimit extends APIResource {
      * ```
      */
     retrieve(options) {
-        return this._client.get('/organization/spend_limit', {
+        return this._client.get('/organization/spend_limit', Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Create or replace the organization's hard spend limit.
@@ -44366,11 +45265,11 @@ let SpendLimit$1 = class SpendLimit extends APIResource {
      * ```
      */
     update(body, options) {
-        return this._client.post('/organization/spend_limit', {
+        return this._client.post('/organization/spend_limit', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Delete the organization's hard spend limit.
@@ -44382,14 +45281,60 @@ let SpendLimit$1 = class SpendLimit extends APIResource {
      * ```
      */
     delete(options) {
-        return this._client.delete('/organization/spend_limit', {
+        return this._client.delete('/organization/spend_limit', Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 };
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+let TextWatermarking$1 = class TextWatermarking extends APIResource {
+    /**
+     * Get the organization's default text watermarking model selection. Available only
+     * to organizations enabled for text watermarking. Otherwise, returns HTTP 403 with
+     * code text_watermarking_unavailable, even with a valid Admin API key.
+     *
+     * @example
+     * ```ts
+     * const organizationTextWatermarking =
+     *   await client.admin.organization.textWatermarking.retrieve();
+     * ```
+     */
+    retrieve(options) {
+        return this._client.get('/organization/text_watermarking', Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Replace the organization's default text watermarking model selection. The bare
+     * model ID covers every `service_tier` except `ultrafast`, including `default`,
+     * `flex`, `fast`, and `priority`. For `auto`, the resolved tier determines the
+     * selection. To enable both regular and ultrafast requests where supported, send
+     * `{"enabled_model_ids": ["gpt-6.2-sol", "gpt-6.2-sol (ultrafast)"]}`. Use the
+     * suffix only in watermarking settings. Keep the bare model ID in generation
+     * requests. Available only to organizations enabled for text watermarking.
+     * Otherwise, returns HTTP 403 with code text_watermarking_unavailable, even with a
+     * valid Admin API key.
+     *
+     * @example
+     * ```ts
+     * const organizationTextWatermarking =
+     *   await client.admin.organization.textWatermarking.update();
+     * ```
+     */
+    update(body, options) {
+        return this._client.post('/organization/text_watermarking', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+};
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+const QueryArrayGlobals = globalThis;
 class Usage extends APIResource {
     /**
      * Get audio speeches usage details for the organization.
@@ -44403,11 +45348,11 @@ class Usage extends APIResource {
      * ```
      */
     audioSpeeches(query, options) {
-        return this._client.get('/organization/usage/audio_speeches', {
+        return this._client.get('/organization/usage/audio_speeches', Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Get audio transcriptions usage details for the organization.
@@ -44421,11 +45366,11 @@ class Usage extends APIResource {
      * ```
      */
     audioTranscriptions(query, options) {
-        return this._client.get('/organization/usage/audio_transcriptions', {
+        return this._client.get('/organization/usage/audio_transcriptions', Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Get code interpreter sessions usage details for the organization.
@@ -44439,11 +45384,11 @@ class Usage extends APIResource {
      * ```
      */
     codeInterpreterSessions(query, options) {
-        return this._client.get('/organization/usage/code_interpreter_sessions', {
+        return this._client.get('/organization/usage/code_interpreter_sessions', Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Get completions usage details for the organization.
@@ -44457,11 +45402,11 @@ class Usage extends APIResource {
      * ```
      */
     completions(query, options) {
-        return this._client.get('/organization/usage/completions', {
+        return this._client.get('/organization/usage/completions', Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Get costs details for the organization.
@@ -44470,16 +45415,44 @@ class Usage extends APIResource {
      * ```ts
      * const response =
      *   await client.admin.organization.usage.costs({
-     *     start_time: 0,
+     *     start_time: 1796256000,
      *   });
      * ```
      */
     costs(query, options) {
-        return this._client.get('/organization/costs', {
+        query = query && { ...query };
+        let queryArraySnapshot = query?.['model_families'];
+        if (QueryArrayGlobals.Array.isArray(queryArraySnapshot)) {
+            queryArraySnapshot = [...queryArraySnapshot];
+            if (queryArraySnapshot.length < 1) {
+                throw new QueryArrayGlobals.RangeError('model_families must contain at least 1 item(s)');
+            }
+            if (query)
+                QueryArrayGlobals.Object.assign(query, { ['model_families']: queryArraySnapshot });
+        }
+        return this._client.get('/organization/costs', Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
+    }
+    /**
+     * Get Decisions API usage details for the organization.
+     *
+     * @example
+     * ```ts
+     * const response =
+     *   await client.admin.organization.usage.decisions({
+     *     start_time: 0,
+     *   });
+     * ```
+     */
+    decisions(query, options) {
+        return this._client.get('/organization/usage/decisions', Promise.resolve(options).then((options) => ({
+            query: Object.fromEntries(Object.entries(query).filter(([, value]) => value !== null)),
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
     /**
      * Get embeddings usage details for the organization.
@@ -44493,11 +45466,11 @@ class Usage extends APIResource {
      * ```
      */
     embeddings(query, options) {
-        return this._client.get('/organization/usage/embeddings', {
+        return this._client.get('/organization/usage/embeddings', Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Get file search calls usage details for the organization.
@@ -44511,11 +45484,11 @@ class Usage extends APIResource {
      * ```
      */
     fileSearchCalls(query, options) {
-        return this._client.get('/organization/usage/file_search_calls', {
+        return this._client.get('/organization/usage/file_search_calls', Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Get images usage details for the organization.
@@ -44529,11 +45502,11 @@ class Usage extends APIResource {
      * ```
      */
     images(query, options) {
-        return this._client.get('/organization/usage/images', {
+        return this._client.get('/organization/usage/images', Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Get moderations usage details for the organization.
@@ -44547,11 +45520,11 @@ class Usage extends APIResource {
      * ```
      */
     moderations(query, options) {
-        return this._client.get('/organization/usage/moderations', {
+        return this._client.get('/organization/usage/moderations', Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Get vector stores usage details for the organization.
@@ -44565,11 +45538,11 @@ class Usage extends APIResource {
      * ```
      */
     vectorStores(query, options) {
-        return this._client.get('/organization/usage/vector_stores', {
+        return this._client.get('/organization/usage/vector_stores', Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Get web search calls usage details for the organization.
@@ -44583,67 +45556,15 @@ class Usage extends APIResource {
      * ```
      */
     webSearchCalls(query, options) {
-        return this._client.get('/organization/usage/web_search_calls', {
+        return this._client.get('/organization/usage/web_search_calls', Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$I = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$I(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$I.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$I.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 let Roles$4 = class Roles extends APIResource {
     /**
      * Assigns an organization role to a group within the organization.
@@ -44658,11 +45579,11 @@ let Roles$4 = class Roles extends APIResource {
      * ```
      */
     create(groupID, body, options) {
-        return this._client.post(path `/organization/groups/${groupID}/roles`, {
+        return this._client.post(path `/organization/groups/${groupID}/roles`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Retrieves an organization role assigned to a group.
@@ -44678,19 +45599,23 @@ let Roles$4 = class Roles extends APIResource {
      */
     retrieve(roleID, params, options) {
         const { group_id } = params;
-        return this._client.get(path `/organization/groups/${group_id}/roles/${roleID}`, {
+        return this._client.get(path `/organization/groups/${group_id}/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     list(groupID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$I(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList(path `/organization/groups/${groupID}/roles`, (NextCursorPage), { query, ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.getAPIList(path `/organization/groups/${groupID}/roles`, (NextCursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
     /**
      * Unassigns an organization role from a group within the organization.
@@ -44706,66 +45631,14 @@ let Roles$4 = class Roles extends APIResource {
      */
     delete(roleID, params, options) {
         const { group_id } = params;
-        return this._client.delete(path `/organization/groups/${group_id}/roles/${roleID}`, {
+        return this._client.delete(path `/organization/groups/${group_id}/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 };
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$H = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$H(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$H.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$H.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 let Users$2 = class Users extends APIResource {
     /**
      * Adds a user to a group.
@@ -44780,11 +45653,11 @@ let Users$2 = class Users extends APIResource {
      * ```
      */
     create(groupID, body, options) {
-        return this._client.post(path `/organization/groups/${groupID}/users`, {
+        return this._client.post(path `/organization/groups/${groupID}/users`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Retrieves a user in a group.
@@ -44800,19 +45673,23 @@ let Users$2 = class Users extends APIResource {
      */
     retrieve(userID, params, options) {
         const { group_id } = params;
-        return this._client.get(path `/organization/groups/${group_id}/users/${userID}`, {
+        return this._client.get(path `/organization/groups/${group_id}/users/${userID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     list(groupID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$H(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList(path `/organization/groups/${groupID}/users`, (NextCursorPage), { query, ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.getAPIList(path `/organization/groups/${groupID}/users`, (NextCursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
     /**
      * Removes a user from a group.
@@ -44828,66 +45705,14 @@ let Users$2 = class Users extends APIResource {
      */
     delete(userID, params, options) {
         const { group_id } = params;
-        return this._client.delete(path `/organization/groups/${group_id}/users/${userID}`, {
+        return this._client.delete(path `/organization/groups/${group_id}/users/${userID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 };
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$G = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$G(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$G.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$G.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 let Groups$1 = class Groups extends APIResource {
     constructor() {
         super(...arguments);
@@ -44905,11 +45730,11 @@ let Groups$1 = class Groups extends APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/organization/groups', {
+        return this._client.post('/organization/groups', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Retrieves a group.
@@ -44923,10 +45748,10 @@ let Groups$1 = class Groups extends APIResource {
      * ```
      */
     retrieve(groupID, options) {
-        return this._client.get(path `/organization/groups/${groupID}`, {
+        return this._client.get(path `/organization/groups/${groupID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Updates a group's information.
@@ -44940,24 +45765,24 @@ let Groups$1 = class Groups extends APIResource {
      * ```
      */
     update(groupID, body, options) {
-        return this._client.post(path `/organization/groups/${groupID}`, {
+        return this._client.post(path `/organization/groups/${groupID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$G(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/organization/groups', (NextCursorPage), {
+        return this._client.getAPIList('/organization/groups', (NextCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Deletes a group from the organization.
@@ -44970,71 +45795,153 @@ let Groups$1 = class Groups extends APIResource {
      * ```
      */
     delete(groupID, options) {
-        return this._client.delete(path `/organization/groups/${groupID}`, {
+        return this._client.delete(path `/organization/groups/${groupID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 };
 Groups$1.Users = Users$2;
 Groups$1.Roles = Roles$4;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$F = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$F(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$F.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$F.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
+let AlertRules$1 = class AlertRules extends APIResource {
+    /**
+     * Create an organization-owned health alert rule.
+     *
+     * @example
+     * ```ts
+     * const healthAlertRule =
+     *   await client.admin.organization.health.alertRules.create({
+     *     condition: {
+     *       threshold: 0,
+     *       window_seconds: 300,
+     *       type: 'error_rate',
+     *     },
+     *     name: 'x',
+     *   });
+     * ```
+     */
+    create(body, options) {
+        return this._client.post('/organization/health/alert_rules', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
+    /**
+     * Retrieve the current configuration of an organization-owned health alert rule.
+     *
+     * @example
+     * ```ts
+     * const healthAlertRule =
+     *   await client.admin.organization.health.alertRules.retrieve(
+     *     'alertrule_ecc2efdd09bd231a9ad9bd2aada37aa7',
+     *   );
+     * ```
+     */
+    retrieve(alertRuleID, options) {
+        return this._client.get(path `/organization/health/alert_rules/${alertRuleID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
+    /**
+     * Update an organization-owned health alert rule using its current version.
+     * Omitted fields are preserved.
+     *
+     * @example
+     * ```ts
+     * const healthAlertRule =
+     *   await client.admin.organization.health.alertRules.update(
+     *     'alertrule_ecc2efdd09bd231a9ad9bd2aada37aa7',
+     *     { expected_version: 1 },
+     *   );
+     * ```
+     */
+    update(alertRuleID, body, options) {
+        return this._client.post(path `/organization/health/alert_rules/${alertRuleID}`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    list(query = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['enabled', 'limit', 'page', 'type'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList('/organization/health/alert_rules', (TokenPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Delete an organization-owned health alert rule using its current version.
+     *
+     * @example
+     * ```ts
+     * const deletedHealthAlertRule =
+     *   await client.admin.organization.health.alertRules.delete(
+     *     'alertrule_ecc2efdd09bd231a9ad9bd2aada37aa7',
+     *     { expected_version: 1 },
+     *   );
+     * ```
+     */
+    delete(alertRuleID, query, options) {
+        return this._client.delete(path `/organization/health/alert_rules/${alertRuleID}`, Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+};
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+let Alerts$2 = class Alerts extends APIResource {
+    /**
+     * Retrieve an immutable trigger or recovery snapshot, retained for 30 days.
+     *
+     * @example
+     * ```ts
+     * const healthAlert =
+     *   await client.admin.organization.health.alerts.retrieve(
+     *     'alert_id',
+     *   );
+     * ```
+     */
+    retrieve(alertID, options) {
+        return this._client.get(path `/organization/health/alerts/${alertID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+};
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+let Health$1 = class Health extends APIResource {
+    constructor() {
+        super(...arguments);
+        this.alerts = new Alerts$2(this._client);
+        this.alertRules = new AlertRules$1(this._client);
+    }
+};
+Health$1.Alerts = Alerts$2;
+Health$1.AlertRules = AlertRules$1;
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 let APIKeys$1 = class APIKeys extends APIResource {
     /**
-     * Retrieves an API key in the project.
+     * Retrieves an API key's current retained metadata in the project.
+     *
+     * Set `include_disabled=true` to retrieve disabled or revoked keys, or active keys
+     * whose owners have lost project access. Revoked keys return `status: "inactive"`.
+     * Without this option, existing not-found responses are preserved. Keys whose
+     * owner or redacted value is no longer retained return `404` even when
+     * `include_disabled=true`.
      *
      * @example
      * ```ts
@@ -45046,26 +45953,74 @@ let APIKeys$1 = class APIKeys extends APIResource {
      * ```
      */
     retrieve(apiKeyID, params, options) {
-        const { project_id } = params;
-        return this._client.get(path `/organization/projects/${project_id}/api_keys/${apiKeyID}`, {
+        const { project_id, ...query } = params;
+        return this._client.get(path `/organization/projects/${project_id}/api_keys/${apiKeyID}`, Promise.resolve(options).then((options) => ({
+            query,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
+    }
+    /**
+     * Updates the scopes, expiration, or monthly hard spend limit of an existing
+     * project API key, including keys owned by service accounts. Requires permission
+     * to write project API keys.
+     *
+     * Provide at least one of `scopes`, `expires_in_seconds`, or `spend_limit`.
+     * Omitted fields stay unchanged. Set `spend_limit` to `null` to remove the limit.
+     *
+     * `scopes` replaces the key's scope restrictions using the same scope identifiers
+     * as the dashboard. An empty array means All permissions, subject to the owner's
+     * effective access; it does not mean no access. Use `["api.all.read"]` for
+     * read-only access or specific scopes such as `["api.files.read"]` for restricted
+     * access. This does not change user or service-account roles or grant admin
+     * permissions. Scope changes follow the same authentication-cache propagation as
+     * dashboard edits.
+     *
+     * Provide `expires_in_seconds` to set the expiration relative to this request. The
+     * value must satisfy the organization's and project's expiry policies. Expired
+     * keys cannot be updated. Retrying resets the expiration relative to the new
+     * request. The response contains only the redacted key, not its secret.
+     *
+     * @example
+     * ```ts
+     * const projectAPIKey =
+     *   await client.admin.organization.projects.apiKeys.update(
+     *     'api_key_id',
+     *     {
+     *       project_id: 'project_id',
+     *       scopes: ['api.all.read'],
+     *     },
+     *   );
+     * ```
+     */
+    update(apiKeyID, params, options) {
+        const { project_id, ...body } = params;
+        return this._client.post(path `/organization/projects/${project_id}/api_keys/${apiKeyID}`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
     list(projectID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$F(query, ['after', 'limit', 'owner_project_access'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'owner_project_access', 'status'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList(path `/organization/projects/${projectID}/api_keys`, (ConversationCursorPage), { query, ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.getAPIList(path `/organization/projects/${projectID}/api_keys`, (ConversationCursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
     /**
-     * Deletes an API key from the project.
+     * Deletes an API key from the project, including keys owned by service accounts.
      *
-     * Returns confirmation of the key deletion, or an error if the key belonged to a
-     * service account.
+     * Requires permission to write project API keys. Deleting a service-account key
+     * does not delete the service account or its other keys.
+     *
+     * Returns confirmation of the key deletion.
      *
      * @example
      * ```ts
@@ -45078,75 +46033,27 @@ let APIKeys$1 = class APIKeys extends APIResource {
      */
     delete(apiKeyID, params, options) {
         const { project_id } = params;
-        return this._client.delete(path `/organization/projects/${project_id}/api_keys/${apiKeyID}`, {
+        return this._client.delete(path `/organization/projects/${project_id}/api_keys/${apiKeyID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 };
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$E = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$E(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$E.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$E.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 class Certificates extends APIResource {
     list(projectID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$E(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList(path `/organization/projects/${projectID}/certificates`, (ConversationCursorPage), { query, ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.getAPIList(path `/organization/projects/${projectID}/certificates`, (ConversationCursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
     /**
      * Activate certificates at the project level.
@@ -45165,7 +46072,12 @@ class Certificates extends APIResource {
      * ```
      */
     activate(projectID, body, options) {
-        return this._client.getAPIList(path `/organization/projects/${projectID}/certificates/activate`, (Page), { body, method: 'post', ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.getAPIList(path `/organization/projects/${projectID}/certificates/activate`, (Page), Promise.resolve(options).then((options) => ({
+            body,
+            method: 'post',
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
     /**
      * Deactivate certificates at the project level. You can atomically and
@@ -45183,7 +46095,12 @@ class Certificates extends APIResource {
      * ```
      */
     deactivate(projectID, body, options) {
-        return this._client.getAPIList(path `/organization/projects/${projectID}/certificates/deactivate`, (Page), { body, method: 'post', ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.getAPIList(path `/organization/projects/${projectID}/certificates/deactivate`, (Page), Promise.resolve(options).then((options) => ({
+            body,
+            method: 'post',
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
 }
 
@@ -45201,10 +46118,10 @@ class DataRetention extends APIResource {
      * ```
      */
     retrieve(projectID, options) {
-        return this._client.get(path `/organization/projects/${projectID}/data_retention`, {
+        return this._client.get(path `/organization/projects/${projectID}/data_retention`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Updates project data retention controls.
@@ -45219,11 +46136,11 @@ class DataRetention extends APIResource {
      * ```
      */
     update(projectID, body, options) {
-        return this._client.post(path `/organization/projects/${projectID}/data_retention`, {
+        return this._client.post(path `/organization/projects/${projectID}/data_retention`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 }
 
@@ -45241,10 +46158,10 @@ class HostedToolPermissions extends APIResource {
      * ```
      */
     retrieve(projectID, options) {
-        return this._client.get(path `/organization/projects/${projectID}/hosted_tool_permissions`, {
+        return this._client.get(path `/organization/projects/${projectID}/hosted_tool_permissions`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Updates hosted tool permissions for a project.
@@ -45258,11 +46175,11 @@ class HostedToolPermissions extends APIResource {
      * ```
      */
     update(projectID, body, options) {
-        return this._client.post(path `/organization/projects/${projectID}/hosted_tool_permissions`, {
+        return this._client.post(path `/organization/projects/${projectID}/hosted_tool_permissions`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 }
 
@@ -45280,10 +46197,10 @@ class ModelPermissions extends APIResource {
      * ```
      */
     retrieve(projectID, options) {
-        return this._client.get(path `/organization/projects/${projectID}/model_permissions`, {
+        return this._client.get(path `/organization/projects/${projectID}/model_permissions`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Updates model permissions for a project.
@@ -45298,11 +46215,11 @@ class ModelPermissions extends APIResource {
      * ```
      */
     update(projectID, body, options) {
-        return this._client.post(path `/organization/projects/${projectID}/model_permissions`, {
+        return this._client.post(path `/organization/projects/${projectID}/model_permissions`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Deletes model permissions for a project.
@@ -45316,75 +46233,27 @@ class ModelPermissions extends APIResource {
      * ```
      */
     delete(projectID, options) {
-        return this._client.delete(path `/organization/projects/${projectID}/model_permissions`, {
+        return this._client.delete(path `/organization/projects/${projectID}/model_permissions`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$D = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$D(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$D.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$D.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 class RateLimits extends APIResource {
     listRateLimits(projectID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$D(query, ['after', 'before', 'limit'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList(path `/organization/projects/${projectID}/rate_limits`, (ConversationCursorPage), { query, ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.getAPIList(path `/organization/projects/${projectID}/rate_limits`, (ConversationCursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
     /**
      * Updates a project rate limit.
@@ -45400,67 +46269,15 @@ class RateLimits extends APIResource {
      */
     updateRateLimit(rateLimitID, params, options) {
         const { project_id, ...body } = params;
-        return this._client.post(path `/organization/projects/${project_id}/rate_limits/${rateLimitID}`, {
+        return this._client.post(path `/organization/projects/${project_id}/rate_limits/${rateLimitID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$C = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$C(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$C.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$C.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 let Roles$3 = class Roles extends APIResource {
     /**
      * Creates a custom role for a project.
@@ -45475,11 +46292,11 @@ let Roles$3 = class Roles extends APIResource {
      * ```
      */
     create(projectID, body, options) {
-        return this._client.post(path `/projects/${projectID}/roles`, {
+        return this._client.post(path `/projects/${projectID}/roles`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Retrieves a project role.
@@ -45495,10 +46312,10 @@ let Roles$3 = class Roles extends APIResource {
      */
     retrieve(roleID, params, options) {
         const { project_id } = params;
-        return this._client.get(path `/projects/${project_id}/roles/${roleID}`, {
+        return this._client.get(path `/projects/${project_id}/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Updates an existing project role.
@@ -45514,24 +46331,24 @@ let Roles$3 = class Roles extends APIResource {
      */
     update(roleID, params, options) {
         const { project_id, ...body } = params;
-        return this._client.post(path `/projects/${project_id}/roles/${roleID}`, {
+        return this._client.post(path `/projects/${project_id}/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     list(projectID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$C(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList(path `/projects/${projectID}/roles`, (NextCursorPage), {
+        return this._client.getAPIList(path `/projects/${projectID}/roles`, (NextCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Deletes a custom role from a project.
@@ -45547,66 +46364,55 @@ let Roles$3 = class Roles extends APIResource {
      */
     delete(roleID, params, options) {
         const { project_id } = params;
-        return this._client.delete(path `/projects/${project_id}/roles/${roleID}`, {
+        return this._client.delete(path `/projects/${project_id}/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 };
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$B = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$B(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$B.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$B.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
+class ServiceTierSettings extends APIResource {
+    /**
+     * Retrieve the configured default and enabled service tiers for a project.
+     *
+     * @example
+     * ```ts
+     * const projectServiceTierSettings =
+     *   await client.admin.organization.projects.serviceTierSettings.retrieve(
+     *     'project_id',
+     *   );
+     * ```
+     */
+    retrieve(projectID, options) {
+        return this._client.get(path `/organization/projects/${projectID}/service_tier_settings`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
+    /**
+     * Update the default or enabled service tiers atomically. Supply at least one
+     * field. Omitted fields keep their current values.
+     *
+     * @example
+     * ```ts
+     * const projectServiceTierSettings =
+     *   await client.admin.organization.projects.serviceTierSettings.update(
+     *     'project_id',
+     *     { default: 'standard' },
+     *   );
+     * ```
+     */
+    update(projectID, body, options) {
+        return this._client.post(path `/organization/projects/${projectID}/service_tier_settings`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 class SpendAlerts extends APIResource {
     /**
      * Creates a project spend alert.
@@ -45629,11 +46435,11 @@ class SpendAlerts extends APIResource {
      * ```
      */
     create(projectID, body, options) {
-        return this._client.post(path `/organization/projects/${projectID}/spend_alerts`, {
+        return this._client.post(path `/organization/projects/${projectID}/spend_alerts`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Retrieves a project spend alert.
@@ -45649,10 +46455,10 @@ class SpendAlerts extends APIResource {
      */
     retrieve(alertID, params, options) {
         const { project_id } = params;
-        return this._client.get(path `/organization/projects/${project_id}/spend_alerts/${alertID}`, {
+        return this._client.get(path `/organization/projects/${project_id}/spend_alerts/${alertID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Updates a project spend alert.
@@ -45677,20 +46483,24 @@ class SpendAlerts extends APIResource {
      */
     update(alertID, params, options) {
         const { project_id, ...body } = params;
-        return this._client.post(path `/organization/projects/${project_id}/spend_alerts/${alertID}`, {
+        return this._client.post(path `/organization/projects/${project_id}/spend_alerts/${alertID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     list(projectID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$B(query, ['after', 'before', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList(path `/organization/projects/${projectID}/spend_alerts`, (ConversationCursorPage), { query, ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.getAPIList(path `/organization/projects/${projectID}/spend_alerts`, (ConversationCursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
     /**
      * Deletes a project spend alert.
@@ -45706,10 +46516,10 @@ class SpendAlerts extends APIResource {
      */
     delete(alertID, params, options) {
         const { project_id } = params;
-        return this._client.delete(path `/organization/projects/${project_id}/spend_alerts/${alertID}`, {
+        return this._client.delete(path `/organization/projects/${project_id}/spend_alerts/${alertID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 }
 
@@ -45727,10 +46537,10 @@ class SpendLimit extends APIResource {
      * ```
      */
     retrieve(projectID, options) {
-        return this._client.get(path `/organization/projects/${projectID}/spend_limit`, {
+        return this._client.get(path `/organization/projects/${projectID}/spend_limit`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Create or replace a project's hard spend limit.
@@ -45749,11 +46559,11 @@ class SpendLimit extends APIResource {
      * ```
      */
     update(projectID, body, options) {
-        return this._client.post(path `/organization/projects/${projectID}/spend_limit`, {
+        return this._client.post(path `/organization/projects/${projectID}/spend_limit`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Delete a project's hard spend limit.
@@ -45767,10 +46577,72 @@ class SpendLimit extends APIResource {
      * ```
      */
     delete(projectID, options) {
-        return this._client.delete(path `/organization/projects/${projectID}/spend_limit`, {
+        return this._client.delete(path `/organization/projects/${projectID}/spend_limit`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
+    }
+}
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+class TextWatermarking extends APIResource {
+    /**
+     * Get a project's effective text watermarking model selection. If the project
+     * cannot see all selected fine-tuned models, the read fails with HTTP 409 and
+     * `error.code` set to `text_watermarking_selection_incomplete`. Restore access to
+     * read the full list. The saved selection stays intact. Available only to
+     * organizations enabled for text watermarking. Otherwise, returns HTTP 403 with
+     * code text_watermarking_unavailable, even with a valid Admin API key.
+     *
+     * @example
+     * ```ts
+     * const projectTextWatermarking =
+     *   await client.admin.organization.projects.textWatermarking.retrieve(
+     *     'proj_123',
+     *   );
+     * ```
+     */
+    retrieve(projectID, options) {
+        return this._client.get(path `/organization/projects/${projectID}/text_watermarking`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Replace a project's text watermarking selection or restore the organization
+     * default. The bare model ID covers every `service_tier` except `ultrafast`,
+     * including `default`, `flex`, `fast`, and `priority`. For `auto`, the resolved
+     * tier determines the selection. To enable both regular and ultrafast requests
+     * where supported, send
+     * `{"enabled_model_ids": ["gpt-6.2-sol", "gpt-6.2-sol (ultrafast)"]}`. Use the
+     * suffix only in watermarking settings. Keep the bare model ID in generation
+     * requests. An empty object reads the current settings without changing them. If
+     * the project cannot see all selected fine-tuned models, the read fails with HTTP
+     * 409 and `error.code` set to `text_watermarking_selection_incomplete`. Restore
+     * access to read the full list. The saved selection stays intact. A concurrent
+     * write can also return HTTP 409 with a null error code. In that case, read the
+     * latest settings and retry. Available only to organizations enabled for text
+     * watermarking. Otherwise, returns HTTP 403 with code
+     * text_watermarking_unavailable, even with a valid Admin API key.
+     *
+     * @example
+     * ```ts
+     * const projectTextWatermarking =
+     *   await client.admin.organization.projects.textWatermarking.update(
+     *     'proj_123',
+     *     {
+     *       enabled_model_ids: ['model-id'],
+     *       source: 'project_override',
+     *     },
+     *   );
+     * ```
+     */
+    update(projectID, body, options) {
+        return this._client.post(path `/organization/projects/${projectID}/text_watermarking`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
 }
 
@@ -45790,11 +46662,11 @@ let Roles$2 = class Roles extends APIResource {
      */
     create(groupID, params, options) {
         const { project_id, ...body } = params;
-        return this._client.post(path `/projects/${project_id}/groups/${groupID}/roles`, {
+        return this._client.post(path `/projects/${project_id}/groups/${groupID}/roles`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Retrieves a project role assigned to a group.
@@ -45810,10 +46682,10 @@ let Roles$2 = class Roles extends APIResource {
      */
     retrieve(roleID, params, options) {
         const { project_id, group_id } = params;
-        return this._client.get(path `/projects/${project_id}/groups/${group_id}/roles/${roleID}`, {
+        return this._client.get(path `/projects/${project_id}/groups/${group_id}/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Lists the project roles assigned to a group within a project.
@@ -45831,7 +46703,11 @@ let Roles$2 = class Roles extends APIResource {
      */
     list(groupID, params, options) {
         const { project_id, ...query } = params;
-        return this._client.getAPIList(path `/projects/${project_id}/groups/${groupID}/roles`, (NextCursorPage), { query, ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.getAPIList(path `/projects/${project_id}/groups/${groupID}/roles`, (NextCursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
     /**
      * Unassigns a project role from a group within a project.
@@ -45847,66 +46723,14 @@ let Roles$2 = class Roles extends APIResource {
      */
     delete(roleID, params, options) {
         const { project_id, group_id } = params;
-        return this._client.delete(path `/projects/${project_id}/groups/${group_id}/roles/${roleID}`, {
+        return this._client.delete(path `/projects/${project_id}/groups/${group_id}/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 };
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$A = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$A(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$A.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$A.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 class Groups extends APIResource {
     constructor() {
         super(...arguments);
@@ -45925,11 +46749,11 @@ class Groups extends APIResource {
      * ```
      */
     create(projectID, body, options) {
-        return this._client.post(path `/organization/projects/${projectID}/groups`, {
+        return this._client.post(path `/organization/projects/${projectID}/groups`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Retrieves a project's group.
@@ -45945,20 +46769,24 @@ class Groups extends APIResource {
      */
     retrieve(groupID, params, options) {
         const { project_id, ...query } = params;
-        return this._client.get(path `/organization/projects/${project_id}/groups/${groupID}`, {
+        return this._client.get(path `/organization/projects/${project_id}/groups/${groupID}`, Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     list(projectID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$A(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList(path `/organization/projects/${projectID}/groups`, (NextCursorPage), { query, ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.getAPIList(path `/organization/projects/${projectID}/groups`, (NextCursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
     /**
      * Revokes a group's access to a project.
@@ -45974,13 +46802,152 @@ class Groups extends APIResource {
      */
     delete(groupID, params, options) {
         const { project_id } = params;
-        return this._client.delete(path `/organization/projects/${project_id}/groups/${groupID}`, {
+        return this._client.delete(path `/organization/projects/${project_id}/groups/${groupID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 }
 Groups.Roles = Roles$2;
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+class AlertRules extends APIResource {
+    /**
+     * Create a project-owned health alert rule. Project filters are bound to the URL
+     * project.
+     *
+     * @example
+     * ```ts
+     * const healthAlertRule =
+     *   await client.admin.organization.projects.health.alertRules.create(
+     *     'x',
+     *     {
+     *       condition: {
+     *         threshold: 0,
+     *         window_seconds: 300,
+     *         type: 'error_rate',
+     *       },
+     *       name: 'x',
+     *     },
+     *   );
+     * ```
+     */
+    create(projectID, body, options) {
+        return this._client.post(path `/organization/projects/${projectID}/health/alert_rules`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Retrieve the current configuration of a health alert rule owned by this project.
+     *
+     * @example
+     * ```ts
+     * const healthAlertRule =
+     *   await client.admin.organization.projects.health.alertRules.retrieve(
+     *     'alertrule_ecc2efdd09bd231a9ad9bd2aada37aa7',
+     *     { project_id: 'x' },
+     *   );
+     * ```
+     */
+    retrieve(alertRuleID, params, options) {
+        const { project_id } = params;
+        return this._client.get(path `/organization/projects/${project_id}/health/alert_rules/${alertRuleID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Update a project-owned health alert rule using its current version. Omitted
+     * fields are preserved.
+     *
+     * @example
+     * ```ts
+     * const healthAlertRule =
+     *   await client.admin.organization.projects.health.alertRules.update(
+     *     'alertrule_ecc2efdd09bd231a9ad9bd2aada37aa7',
+     *     { project_id: 'x', expected_version: 1 },
+     *   );
+     * ```
+     */
+    update(alertRuleID, params, options) {
+        const { project_id, ...body } = params;
+        return this._client.post(path `/organization/projects/${project_id}/health/alert_rules/${alertRuleID}`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    list(projectID, query = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['enabled', 'limit', 'page', 'type'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList(path `/organization/projects/${projectID}/health/alert_rules`, (TokenPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Delete a project-owned health alert rule using its current version.
+     *
+     * @example
+     * ```ts
+     * const deletedHealthAlertRule =
+     *   await client.admin.organization.projects.health.alertRules.delete(
+     *     'alertrule_ecc2efdd09bd231a9ad9bd2aada37aa7',
+     *     { project_id: 'x', expected_version: 1 },
+     *   );
+     * ```
+     */
+    delete(alertRuleID, params, options) {
+        const { project_id, expected_version } = params;
+        return this._client.delete(path `/organization/projects/${project_id}/health/alert_rules/${alertRuleID}`, Promise.resolve(options).then((options) => ({
+            query: { expected_version },
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+}
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+let Alerts$1 = class Alerts extends APIResource {
+    /**
+     * Retrieve a retained notification owned by this project using an organization
+     * Admin API key.
+     *
+     * @example
+     * ```ts
+     * const healthAlert =
+     *   await client.admin.organization.projects.health.alerts.retrieve(
+     *     'alert_id',
+     *     { project_id: 'x' },
+     *   );
+     * ```
+     */
+    retrieve(alertID, params, options) {
+        const { project_id } = params;
+        return this._client.get(path `/organization/projects/${project_id}/health/alerts/${alertID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+};
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+class Health extends APIResource {
+    constructor() {
+        super(...arguments);
+        this.alerts = new Alerts$1(this._client);
+        this.alertRules = new AlertRules(this._client);
+    }
+}
+Health.Alerts = Alerts$1;
+Health.AlertRules = AlertRules;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 class APIKeys extends APIResource {
@@ -45998,63 +46965,15 @@ class APIKeys extends APIResource {
      */
     create(serviceAccountID, params, options) {
         const { project_id, ...body } = params;
-        return this._client.post(path `/organization/projects/${project_id}/service_accounts/${serviceAccountID}/api_keys`, { body, ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.post(path `/organization/projects/${project_id}/service_accounts/${serviceAccountID}/api_keys`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$z = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$z(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$z.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$z.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 class ServiceAccounts extends APIResource {
     constructor() {
         super(...arguments);
@@ -46074,11 +46993,11 @@ class ServiceAccounts extends APIResource {
      * ```
      */
     create(projectID, body, options) {
-        return this._client.post(path `/organization/projects/${projectID}/service_accounts`, {
+        return this._client.post(path `/organization/projects/${projectID}/service_accounts`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Retrieves a service account in the project.
@@ -46094,10 +47013,10 @@ class ServiceAccounts extends APIResource {
      */
     retrieve(serviceAccountID, params, options) {
         const { project_id } = params;
-        return this._client.get(path `/organization/projects/${project_id}/service_accounts/${serviceAccountID}`, {
+        return this._client.get(path `/organization/projects/${project_id}/service_accounts/${serviceAccountID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Updates a service account in the project.
@@ -46113,16 +47032,24 @@ class ServiceAccounts extends APIResource {
      */
     update(serviceAccountID, params, options) {
         const { project_id, ...body } = params;
-        return this._client.post(path `/organization/projects/${project_id}/service_accounts/${serviceAccountID}`, { body, ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.post(path `/organization/projects/${project_id}/service_accounts/${serviceAccountID}`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
     list(projectID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$z(query, ['after', 'limit'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList(path `/organization/projects/${projectID}/service_accounts`, (ConversationCursorPage), { query, ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.getAPIList(path `/organization/projects/${projectID}/service_accounts`, (ConversationCursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
     /**
      * Deletes a service account from the project.
@@ -46141,7 +47068,10 @@ class ServiceAccounts extends APIResource {
      */
     delete(serviceAccountID, params, options) {
         const { project_id } = params;
-        return this._client.delete(path `/organization/projects/${project_id}/service_accounts/${serviceAccountID}`, { ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.delete(path `/organization/projects/${project_id}/service_accounts/${serviceAccountID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
 }
 ServiceAccounts.APIKeys = APIKeys;
@@ -46162,11 +47092,11 @@ let Roles$1 = class Roles extends APIResource {
      */
     create(userID, params, options) {
         const { project_id, ...body } = params;
-        return this._client.post(path `/projects/${project_id}/users/${userID}/roles`, {
+        return this._client.post(path `/projects/${project_id}/users/${userID}/roles`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Retrieves a project role assigned to a user.
@@ -46182,10 +47112,10 @@ let Roles$1 = class Roles extends APIResource {
      */
     retrieve(roleID, params, options) {
         const { project_id, user_id } = params;
-        return this._client.get(path `/projects/${project_id}/users/${user_id}/roles/${roleID}`, {
+        return this._client.get(path `/projects/${project_id}/users/${user_id}/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Lists the project roles assigned to a user within a project.
@@ -46203,7 +47133,11 @@ let Roles$1 = class Roles extends APIResource {
      */
     list(userID, params, options) {
         const { project_id, ...query } = params;
-        return this._client.getAPIList(path `/projects/${project_id}/users/${userID}/roles`, (NextCursorPage), { query, ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.getAPIList(path `/projects/${project_id}/users/${userID}/roles`, (NextCursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
     /**
      * Unassigns a project role from a user within a project.
@@ -46219,66 +47153,14 @@ let Roles$1 = class Roles extends APIResource {
      */
     delete(roleID, params, options) {
         const { project_id, user_id } = params;
-        return this._client.delete(path `/projects/${project_id}/users/${user_id}/roles/${roleID}`, {
+        return this._client.delete(path `/projects/${project_id}/users/${user_id}/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 };
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$y = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$y(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$y.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$y.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 let Users$1 = class Users extends APIResource {
     constructor() {
         super(...arguments);
@@ -46298,11 +47180,11 @@ let Users$1 = class Users extends APIResource {
      * ```
      */
     create(projectID, body, options) {
-        return this._client.post(path `/organization/projects/${projectID}/users`, {
+        return this._client.post(path `/organization/projects/${projectID}/users`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Retrieves a user in the project.
@@ -46318,10 +47200,10 @@ let Users$1 = class Users extends APIResource {
      */
     retrieve(userID, params, options) {
         const { project_id } = params;
-        return this._client.get(path `/organization/projects/${project_id}/users/${userID}`, {
+        return this._client.get(path `/organization/projects/${project_id}/users/${userID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Modifies a user's role in the project.
@@ -46337,20 +47219,24 @@ let Users$1 = class Users extends APIResource {
      */
     update(userID, params, options) {
         const { project_id, ...body } = params;
-        return this._client.post(path `/organization/projects/${project_id}/users/${userID}`, {
+        return this._client.post(path `/organization/projects/${project_id}/users/${userID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     list(projectID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$y(query, ['after', 'limit'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList(path `/organization/projects/${projectID}/users`, (ConversationCursorPage), { query, ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.getAPIList(path `/organization/projects/${projectID}/users`, (ConversationCursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
     /**
      * Deletes a user from the project.
@@ -46369,67 +47255,15 @@ let Users$1 = class Users extends APIResource {
      */
     delete(userID, params, options) {
         const { project_id } = params;
-        return this._client.delete(path `/organization/projects/${project_id}/users/${userID}`, {
+        return this._client.delete(path `/organization/projects/${project_id}/users/${userID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 };
 Users$1.Roles = Roles$1;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$x = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$x(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$x.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$x.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 class Projects extends APIResource {
     constructor() {
         super(...arguments);
@@ -46438,6 +47272,7 @@ class Projects extends APIResource {
         this.apiKeys = new APIKeys$1(this._client);
         this.rateLimits = new RateLimits(this._client);
         this.modelPermissions = new ModelPermissions(this._client);
+        this.serviceTierSettings = new ServiceTierSettings(this._client);
         this.hostedToolPermissions = new HostedToolPermissions(this._client);
         this.groups = new Groups(this._client);
         this.roles = new Roles$3(this._client);
@@ -46445,6 +47280,8 @@ class Projects extends APIResource {
         this.spendLimit = new SpendLimit(this._client);
         this.spendAlerts = new SpendAlerts(this._client);
         this.certificates = new Certificates(this._client);
+        this.health = new Health(this._client);
+        this.textWatermarking = new TextWatermarking(this._client);
     }
     /**
      * Create a new project in the organization. Projects can be created and archived,
@@ -46459,11 +47296,11 @@ class Projects extends APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/organization/projects', {
+        return this._client.post('/organization/projects', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Retrieves a project.
@@ -46477,10 +47314,10 @@ class Projects extends APIResource {
      * ```
      */
     retrieve(projectID, options) {
-        return this._client.get(path `/organization/projects/${projectID}`, {
+        return this._client.get(path `/organization/projects/${projectID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Modifies a project in the organization.
@@ -46494,24 +47331,24 @@ class Projects extends APIResource {
      * ```
      */
     update(projectID, body, options) {
-        return this._client.post(path `/organization/projects/${projectID}`, {
+        return this._client.post(path `/organization/projects/${projectID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$x(query, ['after', 'include_archived', 'limit'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'include_archived', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/organization/projects', (ConversationCursorPage), {
+        return this._client.getAPIList('/organization/projects', (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Archives a project in the organization. Archived projects cannot be used or
@@ -46526,10 +47363,10 @@ class Projects extends APIResource {
      * ```
      */
     archive(projectID, options) {
-        return this._client.post(path `/organization/projects/${projectID}/archive`, {
+        return this._client.post(path `/organization/projects/${projectID}/archive`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 }
 Projects.Users = Users$1;
@@ -46537,6 +47374,7 @@ Projects.ServiceAccounts = ServiceAccounts;
 Projects.APIKeys = APIKeys$1;
 Projects.RateLimits = RateLimits;
 Projects.ModelPermissions = ModelPermissions;
+Projects.ServiceTierSettings = ServiceTierSettings;
 Projects.HostedToolPermissions = HostedToolPermissions;
 Projects.Groups = Groups;
 Projects.Roles = Roles$3;
@@ -46544,60 +47382,10 @@ Projects.DataRetention = DataRetention;
 Projects.SpendLimit = SpendLimit;
 Projects.SpendAlerts = SpendAlerts;
 Projects.Certificates = Certificates;
+Projects.Health = Health;
+Projects.TextWatermarking = TextWatermarking;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$w = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$w(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$w.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$w.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 class Roles extends APIResource {
     /**
      * Assigns an organization role to a user within the organization.
@@ -46612,11 +47400,11 @@ class Roles extends APIResource {
      * ```
      */
     create(userID, body, options) {
-        return this._client.post(path `/organization/users/${userID}/roles`, {
+        return this._client.post(path `/organization/users/${userID}/roles`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Retrieves an organization role assigned to a user.
@@ -46632,19 +47420,23 @@ class Roles extends APIResource {
      */
     retrieve(roleID, params, options) {
         const { user_id } = params;
-        return this._client.get(path `/organization/users/${user_id}/roles/${roleID}`, {
+        return this._client.get(path `/organization/users/${user_id}/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     list(userID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$w(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList(path `/organization/users/${userID}/roles`, (NextCursorPage), { query, ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.getAPIList(path `/organization/users/${userID}/roles`, (NextCursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
     /**
      * Unassigns an organization role from a user within the organization.
@@ -46660,66 +47452,14 @@ class Roles extends APIResource {
      */
     delete(roleID, params, options) {
         const { user_id } = params;
-        return this._client.delete(path `/organization/users/${user_id}/roles/${roleID}`, {
+        return this._client.delete(path `/organization/users/${user_id}/roles/${roleID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$v = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$v(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$v.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$v.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 class Users extends APIResource {
     constructor() {
         super(...arguments);
@@ -46735,10 +47475,10 @@ class Users extends APIResource {
      * ```
      */
     retrieve(userID, options) {
-        return this._client.get(path `/organization/users/${userID}`, {
+        return this._client.get(path `/organization/users/${userID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Modifies a user's role in the organization.
@@ -46750,24 +47490,24 @@ class Users extends APIResource {
      * ```
      */
     update(userID, body, options) {
-        return this._client.post(path `/organization/users/${userID}`, {
+        return this._client.post(path `/organization/users/${userID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$v(query, ['after', 'emails', 'limit'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'emails', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/organization/users', (ConversationCursorPage), {
+        return this._client.getAPIList('/organization/users', (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     /**
      * Deletes a user from the organization.
@@ -46780,19 +47520,374 @@ class Users extends APIResource {
      * ```
      */
     delete(userID, options) {
-        return this._client.delete(path `/organization/users/${userID}`, {
+        return this._client.delete(path `/organization/users/${userID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
 }
 Users.Roles = Roles;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+let EventTypes$1 = class EventTypes extends APIResource {
+    /**
+     * Returns webhook event types visible to the authenticated organization.
+     *
+     * @example
+     * ```ts
+     * const organizationWebhookEventTypeList =
+     *   await client.admin.organization.webhooks.eventTypes.list();
+     * ```
+     */
+    list(options) {
+        return this._client.get('/organization/webhook_event_types', Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+};
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+let Webhooks$1 = class Webhooks extends APIResource {
+    constructor() {
+        super(...arguments);
+        this.eventTypes = new EventTypes$1(this._client);
+    }
+    /**
+     * Creates a webhook endpoint and returns its signing secret once. If a retry
+     * reports that the URL already exists after a lost response, list the endpoints
+     * and rotate the matching endpoint's secret.
+     *
+     * @example
+     * ```ts
+     * const organizationWebhookEndpointWithSecret =
+     *   await client.admin.organization.webhooks.create({
+     *     event_types: ['safety.warning_issued'],
+     *     name: 'Safety warnings',
+     *     url: 'https://example.com/openai/webhooks',
+     *   });
+     * ```
+     */
+    create(body, options) {
+        return this._client.post('/organization/webhook_endpoints', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            maxRetries: options?.maxRetries ?? 0,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Retrieves a webhook endpoint for the authenticated organization.
+     *
+     * @example
+     * ```ts
+     * const organizationWebhookEndpoint =
+     *   await client.admin.organization.webhooks.retrieve(
+     *     'whe_123',
+     *   );
+     * ```
+     */
+    retrieve(webhookEndpointID, options) {
+        return this._client.get(path `/organization/webhook_endpoints/${webhookEndpointID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Updates a webhook endpoint for the authenticated organization.
+     *
+     * @example
+     * ```ts
+     * const organizationWebhookEndpoint =
+     *   await client.admin.organization.webhooks.update(
+     *     'whe_123',
+     *     {
+     *       event_types: ['safety.warning_issued'],
+     *       name: 'Operations warnings',
+     *       url: 'https://example.com/openai/webhooks',
+     *     },
+     *   );
+     * ```
+     */
+    update(webhookEndpointID, body = {}, options) {
+        return this._client.post(path `/organization/webhook_endpoints/${webhookEndpointID}`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    list(query = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList('/organization/webhook_endpoints', (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Deletes a webhook endpoint for the authenticated organization.
+     *
+     * @example
+     * ```ts
+     * const organizationWebhookDeletion =
+     *   await client.admin.organization.webhooks.delete(
+     *     'whe_123',
+     *   );
+     * ```
+     */
+    delete(webhookEndpointID, options) {
+        return this._client.delete(path `/organization/webhook_endpoints/${webhookEndpointID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Rotates the signing secret for a webhook endpoint in the authenticated
+     * organization.
+     *
+     * @example
+     * ```ts
+     * const organizationWebhookEndpointWithSecret =
+     *   await client.admin.organization.webhooks.rotateSecret(
+     *     'whe_123',
+     *     { keep_old_secret_active_for_24_hours: true },
+     *   );
+     * ```
+     */
+    rotateSecret(webhookEndpointID, body = {}, options) {
+        return this._client.post(path `/organization/webhook_endpoints/${webhookEndpointID}/rotate_secret`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            maxRetries: options?.maxRetries ?? 0,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Sends a sample event to a webhook endpoint for the authenticated organization.
+     *
+     * @example
+     * ```ts
+     * const organizationWebhookTestResult =
+     *   await client.admin.organization.webhooks.test('whe_123', {
+     *     event_type: 'safety.warning_issued',
+     *   });
+     * ```
+     */
+    test(webhookEndpointID, body, options) {
+        return this._client.post(path `/organization/webhook_endpoints/${webhookEndpointID}/test`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            maxRetries: options?.maxRetries ?? 0,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+};
+Webhooks$1.EventTypes = EventTypes$1;
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+class FederationRules extends APIResource {
+    /**
+     * Bind verified token attributes to an existing project service account.
+     *
+     * @example
+     * ```ts
+     * const federationRule =
+     *   await client.admin.organization.workloadIdentityProviders.federationRules.create(
+     *     'x',
+     *     {
+     *       attribute_matchers: { foo: 'string' },
+     *       project_id: 'x',
+     *       service_account_id: 'x',
+     *     },
+     *   );
+     * ```
+     */
+    create(workloadIdentityProviderID, body, options) {
+        return this._client.post(path `/organization/workload_identity_providers/${workloadIdentityProviderID}/federation_rules`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Retrieve a federation rule owned by the authenticated organization and provider.
+     *
+     * @example
+     * ```ts
+     * const federationRule =
+     *   await client.admin.organization.workloadIdentityProviders.federationRules.retrieve(
+     *     'x',
+     *     { workload_identity_provider_id: 'x' },
+     *   );
+     * ```
+     */
+    retrieve(workloadIdentityFederationRuleID, params, options) {
+        const { workload_identity_provider_id } = params;
+        return this._client.get(path `/organization/workload_identity_providers/${workload_identity_provider_id}/federation_rules/${workloadIdentityFederationRuleID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Update supplied matcher, permission, metadata, or enabled fields.
+     *
+     * @example
+     * ```ts
+     * const federationRule =
+     *   await client.admin.organization.workloadIdentityProviders.federationRules.update(
+     *     'x',
+     *     { workload_identity_provider_id: 'x' },
+     *   );
+     * ```
+     */
+    update(workloadIdentityFederationRuleID, params, options) {
+        const { workload_identity_provider_id, ...body } = params;
+        return this._client.post(path `/organization/workload_identity_providers/${workload_identity_provider_id}/federation_rules/${workloadIdentityFederationRuleID}`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    list(workloadIdentityProviderID, query = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'service_account_id'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList(path `/organization/workload_identity_providers/${workloadIdentityProviderID}/federation_rules`, (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Delete a federation rule to a project service account.
+     *
+     * @example
+     * ```ts
+     * const federationRuleDeleted =
+     *   await client.admin.organization.workloadIdentityProviders.federationRules.delete(
+     *     'x',
+     *     { workload_identity_provider_id: 'x' },
+     *   );
+     * ```
+     */
+    delete(workloadIdentityFederationRuleID, params, options) {
+        const { workload_identity_provider_id } = params;
+        return this._client.delete(path `/organization/workload_identity_providers/${workload_identity_provider_id}/federation_rules/${workloadIdentityFederationRuleID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+}
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+class WorkloadIdentityProviders extends APIResource {
+    constructor() {
+        super(...arguments);
+        this.federationRules = new FederationRules(this._client);
+    }
+    /**
+     * Register an OIDC provider for keyless project service-account authentication.
+     *
+     * @example
+     * ```ts
+     * const workloadIdentityProvider =
+     *   await client.admin.organization.workloadIdentityProviders.create(
+     *     {
+     *       audience: 'x',
+     *       issuer: 'x',
+     *       name: 'x',
+     *       type: 'oidc',
+     *     },
+     *   );
+     * ```
+     */
+    create(body, options) {
+        return this._client.post('/organization/workload_identity_providers', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Retrieve an OIDC provider in the authenticated organization.
+     *
+     * @example
+     * ```ts
+     * const workloadIdentityProvider =
+     *   await client.admin.organization.workloadIdentityProviders.retrieve(
+     *     'x',
+     *   );
+     * ```
+     */
+    retrieve(workloadIdentityProviderID, options) {
+        return this._client.get(path `/organization/workload_identity_providers/${workloadIdentityProviderID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Update supplied provider fields, preserving omitted fields.
+     *
+     * @example
+     * ```ts
+     * const workloadIdentityProvider =
+     *   await client.admin.organization.workloadIdentityProviders.update(
+     *     'x',
+     *   );
+     * ```
+     */
+    update(workloadIdentityProviderID, body = {}, options) {
+        return this._client.post(path `/organization/workload_identity_providers/${workloadIdentityProviderID}`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    list(query = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList('/organization/workload_identity_providers', (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Delete a provider after deleting all its federation rules.
+     *
+     * @example
+     * ```ts
+     * const workloadIdentityProviderDeleted =
+     *   await client.admin.organization.workloadIdentityProviders.delete(
+     *     'x',
+     *   );
+     * ```
+     */
+    delete(workloadIdentityProviderID, options) {
+        return this._client.delete(path `/organization/workload_identity_providers/${workloadIdentityProviderID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+}
+WorkloadIdentityProviders.FederationRules = FederationRules;
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 class Organization extends APIResource {
     constructor() {
         super(...arguments);
-        this.externalStorage = new ExternalStorage(this._client);
         this.auditLogs = new AuditLogs(this._client);
         this.adminAPIKeys = new AdminAPIKeys(this._client);
         this.usage = new Usage(this._client);
@@ -46801,13 +47896,52 @@ class Organization extends APIResource {
         this.groups = new Groups$1(this._client);
         this.roles = new Roles$5(this._client);
         this.dataRetention = new DataRetention$1(this._client);
+        this.externalKeys = new ExternalKeys(this._client);
+        this.workloadIdentityProviders = new WorkloadIdentityProviders(this._client);
+        this.externalStorage = new ExternalStorage(this._client);
         this.spendLimit = new SpendLimit$1(this._client);
         this.spendAlerts = new SpendAlerts$1(this._client);
         this.certificates = new Certificates$1(this._client);
         this.projects = new Projects(this._client);
+        this.health = new Health$1(this._client);
+        this.serviceTierSettings = new ServiceTierSettings$1(this._client);
+        this.apiKeySettings = new APIKeySettings(this._client);
+        this.textWatermarking = new TextWatermarking$1(this._client);
+        this.webhooks = new Webhooks$1(this._client);
+    }
+    /**
+     * Retrieve the organization bound to the Admin API key. Requires
+     * organization.read.
+     *
+     * @example
+     * ```ts
+     * const organizationProfile =
+     *   await client.admin.organization.retrieve();
+     * ```
+     */
+    retrieve(options) {
+        return this._client.get('/organization', Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
+    }
+    /**
+     * Update the organization bound to the Admin API key. Requires organization.write.
+     *
+     * @example
+     * ```ts
+     * const organizationProfile =
+     *   await client.admin.organization.update({ title: 'x' });
+     * ```
+     */
+    update(body, options) {
+        return this._client.post('/organization', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
 }
-Organization.ExternalStorage = ExternalStorage;
 Organization.AuditLogs = AuditLogs;
 Organization.AdminAPIKeys = AdminAPIKeys;
 Organization.Usage = Usage;
@@ -46816,10 +47950,18 @@ Organization.Users = Users;
 Organization.Groups = Groups$1;
 Organization.Roles = Roles$5;
 Organization.DataRetention = DataRetention$1;
+Organization.ExternalKeys = ExternalKeys;
+Organization.WorkloadIdentityProviders = WorkloadIdentityProviders;
+Organization.ExternalStorage = ExternalStorage;
 Organization.SpendLimit = SpendLimit$1;
 Organization.SpendAlerts = SpendAlerts$1;
 Organization.Certificates = Certificates$1;
 Organization.Projects = Projects;
+Organization.Health = Health$1;
+Organization.ServiceTierSettings = ServiceTierSettings$1;
+Organization.APIKeySettings = APIKeySettings;
+Organization.TextWatermarking = TextWatermarking$1;
+Organization.Webhooks = Webhooks$1;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 class Admin extends APIResource {
@@ -46840,12 +47982,20 @@ class Speech extends APIResource {
      *
      * Returns the audio file content, or a stream of audio events.
      *
+     * The `tts-1`, `tts-1-hd`, `gpt-4o-mini-tts`, `gpt-4o-mini-tts-2025-03-20`, and
+     * `gpt-4o-mini-tts-2025-12-15` models are deprecated and scheduled to shut down on
+     * January 6, 2027. These examples use the existing Speech API; for new
+     * integrations, migrate to `gpt-realtime-2.1-mini` through the
+     * [Realtime API](https://developers.openai.com/api/docs/guides/realtime). See the
+     * [deprecation schedule](https://developers.openai.com/api/docs/deprecations) for
+     * migration details.
+     *
      * @example
      * ```ts
      * const speech = await client.audio.speech.create({
      *   input: 'input',
-     *   model: 'tts-1',
-     *   voice: 'alloy',
+     *   model: 'gpt-4o-mini-tts',
+     *   voice: 'ash',
      * });
      *
      * const content = await speech.blob();
@@ -46853,29 +48003,31 @@ class Speech extends APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/audio/speech', {
+        return this._client.post('/audio/speech', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ Accept: 'application/octet-stream' }, options?.headers]),
             __security: { bearerAuth: true },
             __binaryResponse: true,
-        });
+        })));
     }
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+function withBodyFinalization$b(options, finalization) {
+    return { ...options, __metadata: { ...options.__metadata, ...finalization } };
+}
 /**
  * Turn audio into text or text into audio.
  */
 class Transcriptions extends APIResource {
     create(body, options) {
-        return this._client.post('/audio/transcriptions', multipartFormRequestOptions({
+        return this._client.post('/audio/transcriptions', Promise.resolve(options).then((options) => multipartFormRequestOptions(withBodyFinalization$b(((request) => ({ ...request, __metadata: { model: body.model } }))({
             body,
             ...options,
             stream: body.stream ?? false,
-            __metadata: { model: body.model },
             __security: { bearerAuth: true },
-        }, this._client));
+        }), { streamFromBody: true }), this._client)));
     }
 }
 
@@ -46883,9 +48035,153 @@ class Transcriptions extends APIResource {
 /**
  * Turn audio into text or text into audio.
  */
-class Translations extends APIResource {
+let Translations$1 = class Translations extends APIResource {
     create(body, options) {
-        return this._client.post('/audio/translations', multipartFormRequestOptions({ body, ...options, __metadata: { model: body.model }, __security: { bearerAuth: true } }, this._client));
+        return this._client.post('/audio/translations', Promise.resolve(options).then((options) => multipartFormRequestOptions(((request) => ({ ...request, __metadata: { model: body.model } }))({
+            body,
+            ...options,
+            __security: { bearerAuth: true },
+        }), this._client)));
+    }
+};
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+/**
+ * Turn audio into text or text into audio.
+ */
+class VoiceConsents extends APIResource {
+    /**
+     * Upload a voice consent recording.
+     *
+     * @example
+     * ```ts
+     * const voiceConsent =
+     *   await client.audio.voiceConsents.create({
+     *     language: 'language',
+     *     name: 'name',
+     *     recording: fs.createReadStream('path/to/file'),
+     *   });
+     * ```
+     */
+    create(body, options) {
+        return this._client.post('/audio/voice_consents', Promise.resolve(options).then((options) => multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
+    }
+    /**
+     * Retrieves a voice consent recording.
+     *
+     * @example
+     * ```ts
+     * const voiceConsent =
+     *   await client.audio.voiceConsents.retrieve('consent_id');
+     * ```
+     */
+    retrieve(consentID, options) {
+        return this._client.get(path `/audio/voice_consents/${consentID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Updates a voice consent recording (metadata only).
+     *
+     * @example
+     * ```ts
+     * const voiceConsent =
+     *   await client.audio.voiceConsents.update(
+     *     'consent_id',
+     *     { name: 'name' },
+     *   );
+     * ```
+     */
+    update(consentID, body, options) {
+        return this._client.post(path `/audio/voice_consents/${consentID}`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { bearerAuth: true },
+        })));
+    }
+    list(query = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList('/audio/voice_consents', (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Deletes a voice consent recording.
+     *
+     * @example
+     * ```ts
+     * const voiceConsentDeleted =
+     *   await client.audio.voiceConsents.delete('consent_id');
+     * ```
+     */
+    delete(consentID, options) {
+        return this._client.delete(path `/audio/voice_consents/${consentID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
+    }
+}
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+/**
+ * Turn audio into text or text into audio.
+ */
+class Voices extends APIResource {
+    /**
+     * Creates a voice from a text prompt or from a consent recording and an audio
+     * sample.
+     *
+     * For prompt-based creation, send `type: "prompt"` with a `name` and `prompt` as
+     * JSON or multipart form data. For creation from an audio sample, send
+     * `type: "audio_sample"` with a `name`, `audio_sample`, and `consent` recording ID
+     * as multipart form data. The type defaults to `audio_sample` when omitted.
+     *
+     * Returns the saved voice's metadata. Voices created from text prompts are
+     * supported only in Live, not in Realtime or the speech endpoint. The response
+     * does not include preview audio.
+     *
+     * @example
+     * ```ts
+     * const voice = await client.audio.voices.create({
+     *   audio_sample: fs.createReadStream('path/to/file'),
+     *   consent: 'consent',
+     *   name: 'x',
+     * });
+     * ```
+     */
+    create(body, options) {
+        return this._client.post('/audio/voices', Promise.resolve(options).then((options) => multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
+    }
+    /**
+     * Deletes a voice created from a text prompt or an audio sample.
+     *
+     * Requires voice write permission and access to the voice's project. Access to
+     * voices created from recordings is limited to eligible customers. See the
+     * [custom voices guide](https://developers.openai.com/api/docs/guides/custom-voices).
+     *
+     * Deleting a voice does not delete its consent recording. Deleting an already
+     * deleted voice returns a 404 error.
+     *
+     * @example
+     * ```ts
+     * const voiceDeleted = await client.audio.voices.delete(
+     *   'voice_id',
+     * );
+     * ```
+     */
+    delete(voiceID, options) {
+        return this._client.delete(path `/audio/voices/${voiceID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 
@@ -46894,67 +48190,19 @@ class Audio extends APIResource {
     constructor() {
         super(...arguments);
         this.transcriptions = new Transcriptions(this._client);
-        this.translations = new Translations(this._client);
+        this.translations = new Translations$1(this._client);
         this.speech = new Speech(this._client);
+        this.voices = new Voices(this._client);
+        this.voiceConsents = new VoiceConsents(this._client);
     }
 }
 Audio.Transcriptions = Transcriptions;
-Audio.Translations = Translations;
+Audio.Translations = Translations$1;
 Audio.Speech = Speech;
+Audio.Voices = Voices;
+Audio.VoiceConsents = VoiceConsents;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$u = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$u(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$u.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$u.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 /**
  * Create large batches of API requests to run asynchronously.
  */
@@ -46963,26 +48211,33 @@ class Batches extends APIResource {
      * Creates and executes a batch from an uploaded file of requests
      */
     create(body, options) {
-        return this._client.post('/batches', { body, ...options, __security: { bearerAuth: true } });
+        return this._client.post('/batches', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Retrieves a batch.
      */
     retrieve(batchID, options) {
-        return this._client.get(path `/batches/${batchID}`, { ...options, __security: { bearerAuth: true } });
+        return this._client.get(path `/batches/${batchID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$u(query, ['after', 'limit'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/batches', (CursorPage), {
+        return this._client.getAPIList('/batches', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Cancels an in-progress batch. The batch will be in status `cancelling` for up to
@@ -46990,206 +48245,406 @@ class Batches extends APIResource {
      * (if any) available in the output file.
      */
     cancel(batchID, options) {
-        return this._client.post(path `/batches/${batchID}/cancel`, {
+        return this._client.post(path `/batches/${batchID}/cancel`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$t = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$t(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$t.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$t.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 /**
  * Build Assistants that can call models and use tools.
  */
 class Assistants extends APIResource {
     /**
-     * Create an assistant with a model and instructions.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Create an assistant with a model and instructions.
      *
      * @deprecated
      */
     create(body, options) {
-        return this._client.post('/assistants', {
+        return this._client.post('/assistants', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
-     * Retrieves an assistant.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Retrieves an assistant.
      *
      * @deprecated
      */
     retrieve(assistantID, options) {
-        return this._client.get(path `/assistants/${assistantID}`, {
+        return this._client.get(path `/assistants/${assistantID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
-     * Modifies an assistant.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Modifies an assistant.
      *
      * @deprecated
      */
     update(assistantID, body, options) {
-        return this._client.post(path `/assistants/${assistantID}`, {
+        return this._client.post(path `/assistants/${assistantID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$t(query, ['after', 'before', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/assistants', (CursorPage), {
+        return this._client.getAPIList('/assistants', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
-     * Delete an assistant.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Delete an assistant.
      *
      * @deprecated
      */
     delete(assistantID, options) {
-        return this._client.delete(path `/assistants/${assistantID}`, {
+        return this._client.delete(path `/assistants/${assistantID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
 }
 
-let Sessions$3 = class Sessions extends APIResource {
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+class Invocations extends APIResource {
     /**
-     * Create an ephemeral API token for use in client-side applications with the
-     * Realtime API. Can be configured with the same session parameters as the
-     * `session.update` client event.
-     *
-     * It responds with a session object, plus a `client_secret` key which contains a
-     * usable ephemeral API token that can be used to authenticate browser clients for
-     * the Realtime API.
+     * Queues a manual delivery without changing the saved schedule.
      *
      * @example
      * ```ts
-     * const session =
-     *   await client.beta.realtime.sessions.create();
+     * const automationInvocation =
+     *   await client.beta.agents.automations.invocations.create(
+     *     'automation_id',
+     *   );
      * ```
      */
-    create(body, options) {
-        return this._client.post('/realtime/sessions', {
-            body,
+    create(automationID, options) {
+        return this._client.post(path `/agents/automations/${automationID}/invocations`, Promise.resolve(options).then((options) => ({
             ...options,
-            headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
-};
-
-class TranscriptionSessions extends APIResource {
     /**
-     * Create an ephemeral API token for use in client-side applications with the
-     * Realtime API specifically for realtime transcriptions. Can be configured with
-     * the same session parameters as the `transcription_session.update` client event.
-     *
-     * It responds with a session object, plus a `client_secret` key which contains a
-     * usable ephemeral API token that can be used to authenticate browser clients for
-     * the Realtime API.
+     * Retrieves a delivery record for a project-owned automation.
      *
      * @example
      * ```ts
-     * const transcriptionSession =
-     *   await client.beta.realtime.transcriptionSessions.create();
+     * const automationInvocation =
+     *   await client.beta.agents.automations.invocations.retrieve(
+     *     'invocation_id',
+     *     { automation_id: 'automation_id' },
+     *   );
      * ```
      */
-    create(body, options) {
-        return this._client.post('/realtime/transcription_sessions', {
-            body,
+    retrieve(invocationID, params, options) {
+        const { automation_id } = params;
+        return this._client.get(path `/agents/automations/${automation_id}/invocations/${invocationID}`, Promise.resolve(options).then((options) => ({
             ...options,
-            headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
+    }
+    list(automationID, query = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList(path `/agents/automations/${automationID}/invocations`, (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
     }
 }
 
-/**
- * @deprecated Realtime has now launched and is generally available. The old beta API is now deprecated.
- */
-let Realtime$1 = class Realtime extends APIResource {
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+class Automations extends APIResource {
     constructor() {
         super(...arguments);
-        this.sessions = new Sessions$3(this._client);
-        this.transcriptionSessions = new TranscriptionSessions(this._client);
+        this.invocations = new Invocations(this._client);
     }
-};
-Realtime$1.Sessions = Sessions$3;
-Realtime$1.TranscriptionSessions = TranscriptionSessions;
+    /**
+     * Saves an active automation without invoking it immediately.
+     *
+     * @example
+     * ```ts
+     * const automation =
+     *   await client.beta.agents.automations.create({
+     *     expression: 'x',
+     *     name: 'x',
+     *     target: {
+     *       environment: { type: 'none' },
+     *       input: [
+     *         {
+     *           content: [{ text: 'text', type: 'input_text' }],
+     *           role: 'user',
+     *         },
+     *       ],
+     *       type: 'new_session',
+     *     },
+     *     timezone: 'x',
+     *     type: 'periodic',
+     *   });
+     * ```
+     */
+    create(body, options) {
+        return this._client.post('/agents/automations', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Retrieves a project-owned automation.
+     *
+     * @example
+     * ```ts
+     * const automation =
+     *   await client.beta.agents.automations.retrieve(
+     *     'automation_id',
+     *   );
+     * ```
+     */
+    retrieve(automationID, options) {
+        return this._client.get(path `/agents/automations/${automationID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Updates supplied fields; target and metadata replace the whole field.
+     *
+     * @example
+     * ```ts
+     * const automation =
+     *   await client.beta.agents.automations.update(
+     *     'automation_id',
+     *   );
+     * ```
+     */
+    update(automationID, body, options) {
+        return this._client.post(path `/agents/automations/${automationID}`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    list(query = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'session_id'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList('/agents/automations', (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Deletes the automation and prevents future invocations without deleting its
+     * target session.
+     *
+     * @example
+     * ```ts
+     * const automationDeleted =
+     *   await client.beta.agents.automations.delete(
+     *     'automation_id',
+     *   );
+     * ```
+     */
+    delete(automationID, options) {
+        return this._client.delete(path `/agents/automations/${automationID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Pauses future scheduled delivery without stopping an active session.
+     *
+     * @example
+     * ```ts
+     * const automation =
+     *   await client.beta.agents.automations.pause(
+     *     'automation_id',
+     *   );
+     * ```
+     */
+    pause(automationID, options) {
+        return this._client.post(path `/agents/automations/${automationID}/pause`, Promise.resolve(options).then((options) => ({
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Resumes scheduled delivery; one-time automations without a pending invocation
+     * require a future run_at.
+     *
+     * @example
+     * ```ts
+     * const automation =
+     *   await client.beta.agents.automations.resume(
+     *     'automation_id',
+     *   );
+     * ```
+     */
+    resume(automationID, options) {
+        return this._client.post(path `/agents/automations/${automationID}/resume`, Promise.resolve(options).then((options) => ({
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+}
+Automations.Invocations = Invocations;
+
+/** Beta: uploaded file IDs remain available after partial preparation or staging failure. */
+class AgentFileUploadError extends OpenAIError {
+    constructor(uploadedFiles, cause) {
+        super('Agent file preparation or staging failed; uploaded files remain caller-owned.');
+        this.name = 'AgentFileUploadError';
+        this.uploadedFiles = uploadedFiles;
+        Object.defineProperty(this, 'cause', { value: cause, configurable: true });
+    }
+}
+/** @internal */
+function validateAgentFilePath(path) {
+    const parts = path.split('/');
+    const root = parts[2] ?? '';
+    if (!path.startsWith('/workspace/') ||
+        path.includes('\\') ||
+        path.includes('\0') ||
+        parts.slice(1).some((part) => part === '' || part === '.' || part === '..') ||
+        root === '.codex' ||
+        root === '.managed-agents' ||
+        root.startsWith('.managed-agents-') ||
+        path === '/workspace/outputs') {
+        throw new OpenAIError('Agent files require a non-reserved absolute file path inside /workspace');
+    }
+}
+function preflight(files, options) {
+    const entries = Object.entries(files);
+    const headers = buildHeaders([options.headers]);
+    if (entries.length > 1 &&
+        (headers.values.has('idempotency-key') ||
+            (!headers.nulls.has('idempotency-key') && options?.idempotencyKey !== undefined))) {
+        throw new OpenAIError('Do not reuse an Idempotency-Key across multiple file uploads');
+    }
+    const paths = { children: new Map() };
+    for (const [path] of entries) {
+        validateAgentFilePath(path);
+        // Index components once instead of repeatedly hashing overlapping ancestor prefixes.
+        let node = paths;
+        for (const part of path.split('/')) {
+            if (node.file) {
+                throw new OpenAIError('Agent file destinations conflict');
+            }
+            let child = node.children.get(part);
+            if (!child) {
+                child = { children: new Map() };
+                node.children.set(part, child);
+            }
+            node = child;
+        }
+        if (node.children.size > 0) {
+            throw new OpenAIError('Agent file destinations conflict');
+        }
+        node.file = true;
+    }
+    return entries;
+}
+/** @internal */
+async function prepareAgentFiles(client, files, options) {
+    const requestOptions = { ...options };
+    // Internal SDK read: capture effective headers once, including defaults and explicit omissions.
+    const headers = buildHeaders([client['_options'].defaultHeaders, requestOptions.headers]);
+    requestOptions.headers = headers;
+    const entries = preflight(files, requestOptions);
+    if (entries.length > 1) {
+        // Keep a later mutation of client defaults from adding one key to this entire batch.
+        headers.nulls.add('idempotency-key');
+    }
+    const prepared = { files: [], uploadedFiles: [] };
+    try {
+        for (const [path, file] of entries) {
+            // oxlint-disable-next-line no-await-in-loop -- Stop on the first failure and expose precisely the uploads already created.
+            const uploaded = await client.files.create({ file, purpose: 'user_data' }, requestOptions);
+            prepared.uploadedFiles.push(uploaded);
+            prepared.files.push({ type: 'file_id', file_id: uploaded.id, path });
+        }
+        return prepared;
+    }
+    catch (error) {
+        throw new AgentFileUploadError(prepared.uploadedFiles, error);
+    }
+}
+/** @internal */
+async function uploadAgentFile(client, resource, environmentID, params, options) {
+    const prepared = await prepareAgentFiles(client, { [params.path]: params.file }, options);
+    const [reference] = prepared.files;
+    const [uploadedFile] = prepared.uploadedFiles;
+    if (!reference || !uploadedFile) {
+        throw new OpenAIError('Missing prepared agent file');
+    }
+    try {
+        return { uploadedFile, environmentFile: await resource.create(environmentID, reference, options) };
+    }
+    catch (error) {
+        throw new AgentFileUploadError(prepared.uploadedFiles, error);
+    }
+}
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 let Files$3 = class Files extends APIResource {
     /**
-     * Copies inline bytes or a Files API file into a connected execution environment.
-     * See
+     * Writes inline bytes or a Files API file, replacing an existing regular file at
+     * the same path. Uploading wakes a suspended session-owned sandbox that supports
+     * restore. Early in that restore, uploads can return success once their files are
+     * durably saved. Later uploads wait for the sandbox to connect. Upload between
+     * turns and wait for all uploads to succeed before sending input. The next turn
+     * waits for all accepted files to be installed. If installation fails after a
+     * successful upload, the session fails and its error identifies the file. See
      * [environment files](https://developers.openai.com/api/docs/guides/agents-api/environments/files).
      *
      * @example
@@ -47197,21 +48652,17 @@ let Files$3 = class Files extends APIResource {
      * const environmentFile =
      *   await client.beta.agents.environments.files.create(
      *     'environment_id',
-     *     {
-     *       type: 'inline',
-     *       path: '/workspace/example.txt',
-     *       data: 'SGVsbG8K',
-     *     },
+     *     { file_id: 'x', path: 'x', type: 'file_id' },
      *   );
      * ```
      */
     create(environmentID, body, options) {
-        return this._client.post(path `/agents/environments/${environmentID}/files`, {
+        return this._client.post(path `/agents/environments/${environmentID}/files`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Lists live files on a connected execution environment with optional directory
@@ -47229,68 +48680,24 @@ let Files$3 = class Files extends APIResource {
      * ```
      */
     list(environmentID, query = {}, options) {
-        return this._client.getAPIList(path `/agents/environments/${environmentID}/files`, (TokenPage), {
+        return this._client.getAPIList(path `/agents/environments/${environmentID}/files`, (TokenPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
+    }
+    /** Beta: prepare initial hosted file references; uploaded Files API objects remain caller-owned. */
+    prepare(files, options) {
+        return prepareAgentFiles(this._client, files, options);
+    }
+    /** Beta: upload one local file and stage its reference in a live environment. */
+    upload(environmentID, params, options) {
+        return uploadAgentFile(this._client, this, environmentID, params, options);
     }
 };
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$s = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$s(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$s.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$s.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 class Templates extends APIResource {
     /**
      * Creates reusable environment configuration without returning confidential setup
@@ -47304,12 +48711,12 @@ class Templates extends APIResource {
      * ```
      */
     create(body = {}, options) {
-        return this._client.post('/agents/environments/templates', {
+        return this._client.post('/agents/environments/templates', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Retrieves reusable environment configuration without returning confidential
@@ -47325,11 +48732,11 @@ class Templates extends APIResource {
      * ```
      */
     retrieve(environmentTemplateID, options) {
-        return this._client.get(path `/agents/environments/templates/${environmentTemplateID}`, {
+        return this._client.get(path `/agents/environments/templates/${environmentTemplateID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Updates reusable environment configuration without returning confidential
@@ -47345,26 +48752,26 @@ class Templates extends APIResource {
      * ```
      */
     update(environmentTemplateID, body = {}, options) {
-        return this._client.post(path `/agents/environments/templates/${environmentTemplateID}`, {
+        return this._client.post(path `/agents/environments/templates/${environmentTemplateID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$s(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/agents/environments/templates', (CursorPage), {
+        return this._client.getAPIList('/agents/environments/templates', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Deletes reusable environment configuration and all confidential template inputs.
@@ -47380,11 +48787,11 @@ class Templates extends APIResource {
      * ```
      */
     delete(environmentTemplateID, options) {
-        return this._client.delete(path `/agents/environments/templates/${environmentTemplateID}`, {
+        return this._client.delete(path `/agents/environments/templates/${environmentTemplateID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
 }
 
@@ -47394,6 +48801,33 @@ class Environments extends APIResource {
         super(...arguments);
         this.files = new Files$3(this._client);
         this.templates = new Templates(this._client);
+    }
+    /**
+     * Creates an OpenAI-hosted environment before creating a session. Requires access
+     * to the prewarming beta.
+     *
+     * @example
+     * ```ts
+     * const environmentInfo =
+     *   await client.beta.agents.environments.create({
+     *     environment: { type: 'openai_hosted' },
+     *   });
+     * ```
+     */
+    create(params, options) {
+        const { 'Idempotency-Key': idempotencyKey, ...body } = params;
+        return this._client.post('/agents/environments', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            headers: buildHeaders([
+                {
+                    'OpenAI-Beta': 'agents=v1',
+                    ...(idempotencyKey != null ? { 'Idempotency-Key': idempotencyKey } : undefined),
+                },
+                options?.headers,
+            ]),
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Retrieves an execution environment's connection status and safe installed
@@ -47409,15 +48843,897 @@ class Environments extends APIResource {
      * ```
      */
     retrieve(environmentID, options) {
-        return this._client.get(path `/agents/environments/${environmentID}`, {
+        return this._client.get(path `/agents/environments/${environmentID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
+    }
+    list(query = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'type'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList('/agents/environments', EnvironmentInfosPage, Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+}
+class EnvironmentInfosPage extends CursorPage {
+    constructor(client, response, body, options) {
+        super(client, response, body, options);
+        this.object = body.object;
+        this.first_id = body.first_id;
+        this.last_id = body.last_id;
     }
 }
 Environments.Files = Files$3;
 Environments.Templates = Templates;
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+let Sessions$4 = class Sessions extends APIResource {
+    list(storeID, query = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['limit', 'page'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList(path `/agents/history_stores/${storeID}/sessions`, (TokenPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+};
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+class HistoryStores extends APIResource {
+    constructor() {
+        super(...arguments);
+        this.sessions = new Sessions$4(this._client);
+    }
+    /**
+     * Create a history store.
+     *
+     * @example
+     * ```ts
+     * const historyStore =
+     *   await client.beta.agents.historyStores.create({
+     *     name: 'Customer support',
+     *   });
+     * ```
+     */
+    create(body, options) {
+        return this._client.post('/agents/history_stores', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Retrieve a history store.
+     *
+     * @example
+     * ```ts
+     * const historyStore =
+     *   await client.beta.agents.historyStores.retrieve(
+     *     'store_id',
+     *   );
+     * ```
+     */
+    retrieve(storeID, options) {
+        return this._client.get(path `/agents/history_stores/${storeID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Update a history store name or metadata.
+     *
+     * @example
+     * ```ts
+     * const historyStore =
+     *   await client.beta.agents.historyStores.update(
+     *     'store_id',
+     *     { name: 'Customer support' },
+     *   );
+     * ```
+     */
+    update(storeID, body, options) {
+        return this._client.post(path `/agents/history_stores/${storeID}`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    list(query = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['limit', 'page'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList('/agents/history_stores', (TokenPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Delete a history store without deleting its source sessions.
+     *
+     * @example
+     * ```ts
+     * const historyStoreDeleted =
+     *   await client.beta.agents.historyStores.delete('store_id');
+     * ```
+     */
+    delete(storeID, options) {
+        return this._client.delete(path `/agents/history_stores/${storeID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+}
+HistoryStores.Sessions = Sessions$4;
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+class Notes extends APIResource {
+    /**
+     * Create a memory note.
+     *
+     * @example
+     * ```ts
+     * const memoryNote =
+     *   await client.beta.agents.memoryStores.notes.create(
+     *     'store_id',
+     *     { content: 'content', path: 'path' },
+     *   );
+     * ```
+     */
+    create(storeID, body, options) {
+        return this._client.post(path `/agents/memory_stores/${storeID}/notes`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Retrieve a memory note.
+     *
+     * @example
+     * ```ts
+     * const memoryNote =
+     *   await client.beta.agents.memoryStores.notes.retrieve(
+     *     'note_id',
+     *     { store_id: 'store_id' },
+     *   );
+     * ```
+     */
+    retrieve(noteID, params, options) {
+        const { store_id } = params;
+        return this._client.get(path `/agents/memory_stores/${store_id}/notes/${noteID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Update a memory note.
+     *
+     * @example
+     * ```ts
+     * const memoryNote =
+     *   await client.beta.agents.memoryStores.notes.update(
+     *     'note_id',
+     *     {
+     *       store_id: 'store_id',
+     *       content: 'content',
+     *       expected_revision: 0,
+     *     },
+     *   );
+     * ```
+     */
+    update(noteID, params, options) {
+        const { store_id, ...body } = params;
+        return this._client.post(path `/agents/memory_stores/${store_id}/notes/${noteID}`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    list(storeID, query = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList(path `/agents/memory_stores/${storeID}/notes`, (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Delete a memory note.
+     *
+     * @example
+     * ```ts
+     * const memoryNoteDeleted =
+     *   await client.beta.agents.memoryStores.notes.delete(
+     *     'note_id',
+     *     { store_id: 'store_id', expected_revision: 0 },
+     *   );
+     * ```
+     */
+    delete(noteID, params, options) {
+        const { store_id, expected_revision } = params;
+        return this._client.delete(path `/agents/memory_stores/${store_id}/notes/${noteID}`, Promise.resolve(options).then((options) => ({
+            query: { expected_revision },
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+}
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+class MemoryStores extends APIResource {
+    constructor() {
+        super(...arguments);
+        this.notes = new Notes(this._client);
+    }
+    /**
+     * Create a memory store.
+     *
+     * @example
+     * ```ts
+     * const memoryStore =
+     *   await client.beta.agents.memoryStores.create({
+     *     name: 'Customer support',
+     *   });
+     * ```
+     */
+    create(body, options) {
+        return this._client.post('/agents/memory_stores', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Retrieve a memory store.
+     *
+     * @example
+     * ```ts
+     * const memoryStore =
+     *   await client.beta.agents.memoryStores.retrieve(
+     *     'store_id',
+     *   );
+     * ```
+     */
+    retrieve(storeID, options) {
+        return this._client.get(path `/agents/memory_stores/${storeID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Update a memory store.
+     *
+     * @example
+     * ```ts
+     * const memoryStore =
+     *   await client.beta.agents.memoryStores.update('store_id', {
+     *     name: 'Customer support',
+     *   });
+     * ```
+     */
+    update(storeID, body, options) {
+        return this._client.post(path `/agents/memory_stores/${storeID}`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    list(query = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['limit', 'page'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList('/agents/memory_stores', (TokenPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+}
+MemoryStores.Notes = Notes;
+
+/** Retain server cursor metadata for legacy Agents items with nullable IDs.
+ * @internal
+ * @yields {T} Each item in server order, failing if pagination cannot advance.
+ */
+async function* agentItems(load) {
+    let after;
+    while (true) {
+        // oxlint-disable-next-line no-await-in-loop -- Each page determines the next cursor.
+        const page = await load(after);
+        yield* page.data;
+        if (!page.has_more) {
+            return;
+        }
+        // Internal SDK read: CursorPage keeps raw metadata but does not expose last_id.
+        // oxlint-disable-next-line prefer-destructuring -- Bracket access intentionally reads a protected internal field.
+        const body = page['body'];
+        // oxlint-disable-next-line unicorn/prefer-at -- Keep published source compatible with ES2020 declarations.
+        const last = page.data[page.data.length - 1];
+        // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Validate only the opaque cursor from response metadata.
+        const cursor = isObj(body) && typeof body['last_id'] === 'string' ? body['last_id'] : last?.id;
+        if (!cursor || cursor === after) {
+            throw new OpenAIError('Agent pagination cannot advance to the next page');
+        }
+        after = cursor;
+    }
+}
+
+var _AgentResultArtifacts_resource, _AgentResultArtifacts_sessionID, _AgentResultArtifacts_turnID;
+/** Beta: artifacts from the exact session and turn represented by a result. */
+class AgentResultArtifacts {
+    constructor(resource, result) {
+        _AgentResultArtifacts_resource.set(this, void 0);
+        _AgentResultArtifacts_sessionID.set(this, void 0);
+        _AgentResultArtifacts_turnID.set(this, void 0);
+        __classPrivateFieldSet(this, _AgentResultArtifacts_resource, resource);
+        __classPrivateFieldSet(this, _AgentResultArtifacts_sessionID, result.session_id);
+        __classPrivateFieldSet(this, _AgentResultArtifacts_turnID, result.turn_id);
+    }
+    /** Find one immutable artifact by its exact hosted path, across all pages. */
+    async retrieve(path, options) {
+        let selected;
+        for await (const artifact of agentItems((after) => __classPrivateFieldGet(this, _AgentResultArtifacts_resource, "f").list(__classPrivateFieldGet(this, _AgentResultArtifacts_sessionID, "f"), {}, { ...options, query: { ...options?.query, after, environment_id: undefined } }))) {
+            if (artifact.session_id === __classPrivateFieldGet(this, _AgentResultArtifacts_sessionID, "f") &&
+                artifact.turn_id === __classPrivateFieldGet(this, _AgentResultArtifacts_turnID, "f") &&
+                artifact.path === path) {
+                if (selected) {
+                    throw new OpenAIError('Multiple artifacts match this result and path');
+                }
+                selected = artifact;
+            }
+        }
+        if (!selected) {
+            throw new OpenAIError('No artifact matches this result and path');
+        }
+        return selected;
+    }
+    /** Return the native binary response for this result's exact artifact path. */
+    async content(path, options) {
+        const artifact = await this.retrieve(path, options);
+        return __classPrivateFieldGet(this, _AgentResultArtifacts_resource, "f").content(artifact.id, { session_id: __classPrivateFieldGet(this, _AgentResultArtifacts_sessionID, "f") }, options);
+    }
+    /** Stream bytes to a caller-chosen destination; the hosted path never selects a local path. */
+    async download(params, options) {
+        const { path, to } = params;
+        const artifact = await this.retrieve(path, options);
+        const response = await __classPrivateFieldGet(this, _AgentResultArtifacts_resource, "f").content(artifact.id, { session_id: __classPrivateFieldGet(this, _AgentResultArtifacts_sessionID, "f") }, options);
+        if (!response.body) {
+            throw new OpenAIError('Artifact response has no content stream');
+        }
+        try {
+            await response.body.pipeTo(to, options?.signal ? { signal: options.signal } : {});
+        }
+        catch (error) {
+            // pipeTo can reject before acquiring a reader, for example when the destination is locked.
+            try {
+                await response.body.cancel();
+            }
+            catch {
+                /* already cancelled or owned by pipeTo */
+            }
+            throw error;
+        }
+        return artifact;
+    }
+}
+_AgentResultArtifacts_resource = new WeakMap(), _AgentResultArtifacts_sessionID = new WeakMap(), _AgentResultArtifacts_turnID = new WeakMap();
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+class Artifacts extends APIResource {
+    /**
+     * Retrieves immutable metadata for one durable session artifact. See
+     * [session artifacts](https://developers.openai.com/api/docs/guides/agents-api/environments/files#openai-hosted-artifacts).
+     *
+     * @example
+     * ```ts
+     * const sessionArtifact =
+     *   await client.beta.agents.sessions.artifacts.retrieve(
+     *     'artifact_id',
+     *     { session_id: 'session_id' },
+     *   );
+     * ```
+     */
+    retrieve(artifactID, params, options) {
+        const { session_id } = params;
+        return this._client.get(path `/agents/sessions/${session_id}/artifacts/${artifactID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    list(sessionID, query = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'environment_id', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList(path `/agents/sessions/${sessionID}/artifacts`, (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Deletes an immutable session artifact without deleting its live environment file
+     * or original Files API object. See
+     * [session artifacts](https://developers.openai.com/api/docs/guides/agents-api/environments/files#openai-hosted-artifacts).
+     *
+     * @example
+     * ```ts
+     * const sessionArtifactDeleted =
+     *   await client.beta.agents.sessions.artifacts.delete(
+     *     'artifact_id',
+     *     { session_id: 'session_id' },
+     *   );
+     * ```
+     */
+    delete(artifactID, params, options) {
+        const { session_id } = params;
+        return this._client.delete(path `/agents/sessions/${session_id}/artifacts/${artifactID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Downloads immutable session artifact bytes after the execution environment
+     * expires. See
+     * [session artifacts](https://developers.openai.com/api/docs/guides/agents-api/environments/files#openai-hosted-artifacts).
+     *
+     * @example
+     * ```ts
+     * const response =
+     *   await client.beta.agents.sessions.artifacts.content(
+     *     'artifact_id',
+     *     { session_id: 'session_id' },
+     *   );
+     *
+     * const content = await response.blob();
+     * console.log(content);
+     * ```
+     */
+    content(artifactID, params, options) {
+        const { session_id } = params;
+        return this._client.get(path `/agents/sessions/${session_id}/artifacts/${artifactID}/content`, Promise.resolve(options).then((options) => ({
+            ...options,
+            headers: buildHeaders([
+                { 'OpenAI-Beta': 'agents=v1', Accept: 'application/octet-stream' },
+                options?.headers,
+            ]),
+            __security: { bearerAuth: true },
+            __binaryResponse: true,
+        })));
+    }
+    /** Beta: bind artifact lookup and downloads to a completed result's exact session and turn. */
+    forResult(result) {
+        return new AgentResultArtifacts(this, result);
+    }
+}
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+class Events extends APIResource {
+    /**
+     * Submits message, cancellation, tool-result, or computer-use approval-response
+     * events to a managed agent session. Cancellation can recover a still-open turn
+     * whose backend execution has ended by marking it cancelled and abandoning
+     * unpublished outputs. Saved results, published files, and existing terminal
+     * outcomes are preserved. HTTP 202 confirms acceptance, not durable completion.
+     * See
+     * [session events](https://developers.openai.com/api/docs/guides/agents-api/sessions/events).
+     *
+     * @example
+     * ```ts
+     * await client.beta.agents.sessions.events.create(
+     *   'session_id',
+     *   {
+     *     events: [
+     *       {
+     *         outcome: {
+     *           input: 'string',
+     *           max_iterations: 0,
+     *           model: 'model',
+     *         },
+     *         type: 'agent.session.input.set_outcome',
+     *       },
+     *     ],
+     *   },
+     * );
+     * ```
+     */
+    create(sessionID, params, options) {
+        const { 'Idempotency-Key': idempotencyKey, ...body } = params;
+        return this._client.post(path `/agents/sessions/${sessionID}/events`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            headers: buildHeaders([
+                {
+                    'OpenAI-Beta': 'agents=v1',
+                    Accept: '*/*',
+                    ...(idempotencyKey != null ? { 'Idempotency-Key': idempotencyKey } : undefined),
+                },
+                options?.headers,
+            ]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    stream(sessionID, query = {}, options) {
+        if (arguments.length < 3) {
+            options = query;
+            query = {};
+        }
+        query = query;
+        return this._client.get(path `/agents/sessions/${sessionID}/events`, Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            headers: buildHeaders([
+                { 'OpenAI-Beta': 'agents=v1', Accept: 'text/event-stream' },
+                options?.headers,
+            ]),
+            stream: true,
+            __streamMode: 'events',
+            __security: { bearerAuth: true },
+        })));
+    }
+}
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+let Items$4 = class Items extends APIResource {
+    list(sessionID, query = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList(path `/agents/sessions/${sessionID}/items`, (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+};
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+class OutcomeEvaluations extends APIResource {
+    /**
+     * Returns one evaluation and its latest status.
+     *
+     * @example
+     * ```ts
+     * const outcomeEvaluation =
+     *   await client.beta.agents.sessions.outcomeEvaluations.retrieve(
+     *     'evaluation_id',
+     *     { session_id: 'session_id', outcome_id: 'outcome_id' },
+     *   );
+     * ```
+     */
+    retrieve(evaluationID, params, options) {
+        const { session_id, outcome_id } = params;
+        return this._client.get(path `/agents/sessions/${session_id}/outcomes/${outcome_id}/evaluations/${evaluationID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Lists evaluations in turn order, including pending evaluations.
+     *
+     * @example
+     * ```ts
+     * // Automatically fetches more pages as needed.
+     * for await (const outcomeEvaluation of client.beta.agents.sessions.outcomeEvaluations.list(
+     *   'outcome_id',
+     *   { session_id: 'session_id' },
+     * )) {
+     *   // ...
+     * }
+     * ```
+     */
+    list(outcomeID, params, options) {
+        const { session_id, ...query } = params;
+        return this._client.getAPIList(path `/agents/sessions/${session_id}/outcomes/${outcomeID}/evaluations`, (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+}
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+class Traces extends APIResource {
+    list(sessionID, query = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList(path `/agents/sessions/${sessionID}/traces`, (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+}
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+let Items$3 = class Items extends APIResource {
+    /**
+     * Lists this subagent's own items across all of its turns. See
+     * [subagent workflows](https://developers.openai.com/api/docs/guides/agents-api/multi-agent).
+     *
+     * @example
+     * ```ts
+     * // Automatically fetches more pages as needed.
+     * for await (const agentSessionItem of client.beta.agents.sessions.subagents.items.list(
+     *   'subagent_id',
+     *   { session_id: 'session_id' },
+     * )) {
+     *   // ...
+     * }
+     * ```
+     */
+    list(subagentID, params, options) {
+        const { session_id, ...query } = params;
+        return this._client.getAPIList(path `/agents/sessions/${session_id}/subagents/${subagentID}/items`, (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+};
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+let Items$2 = class Items extends APIResource {
+    /**
+     * Lists items belonging to one turn of this subagent. See
+     * [subagent workflows](https://developers.openai.com/api/docs/guides/agents-api/multi-agent).
+     *
+     * @example
+     * ```ts
+     * // Automatically fetches more pages as needed.
+     * for await (const agentSessionItem of client.beta.agents.sessions.subagents.turns.items.list(
+     *   'turn_id',
+     *   { session_id: 'session_id', subagent_id: 'subagent_id' },
+     * )) {
+     *   // ...
+     * }
+     * ```
+     */
+    list(turnID, params, options) {
+        const { session_id, subagent_id, ...query } = params;
+        return this._client.getAPIList(path `/agents/sessions/${session_id}/subagents/${subagent_id}/turns/${turnID}/items`, (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+};
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+let Turns$1 = class Turns extends APIResource {
+    constructor() {
+        super(...arguments);
+        this.items = new Items$2(this._client);
+    }
+    /**
+     * Retrieves a turn belonging to this subagent. See
+     * [subagent workflows](https://developers.openai.com/api/docs/guides/agents-api/multi-agent).
+     *
+     * @example
+     * ```ts
+     * const turn =
+     *   await client.beta.agents.sessions.subagents.turns.retrieve(
+     *     'turn_id',
+     *     {
+     *       session_id: 'session_id',
+     *       subagent_id: 'subagent_id',
+     *     },
+     *   );
+     * ```
+     */
+    retrieve(turnID, params, options) {
+        const { session_id, subagent_id } = params;
+        return this._client.get(path `/agents/sessions/${session_id}/subagents/${subagent_id}/turns/${turnID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * Lists all turns of this subagent, including turns after a resume. See
+     * [subagent workflows](https://developers.openai.com/api/docs/guides/agents-api/multi-agent).
+     *
+     * @example
+     * ```ts
+     * // Automatically fetches more pages as needed.
+     * for await (const turn of client.beta.agents.sessions.subagents.turns.list(
+     *   'subagent_id',
+     *   { session_id: 'session_id' },
+     * )) {
+     *   // ...
+     * }
+     * ```
+     */
+    list(subagentID, params, options) {
+        const { session_id, ...query } = params;
+        return this._client.getAPIList(path `/agents/sessions/${session_id}/subagents/${subagentID}/turns`, (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+};
+Turns$1.Items = Items$2;
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+class Subagents extends APIResource {
+    constructor() {
+        super(...arguments);
+        this.items = new Items$3(this._client);
+        this.turns = new Turns$1(this._client);
+    }
+    /**
+     * Retrieves a subagent belonging to this session. See
+     * [subagent workflows](https://developers.openai.com/api/docs/guides/agents-api/multi-agent).
+     *
+     * @example
+     * ```ts
+     * const subagent =
+     *   await client.beta.agents.sessions.subagents.retrieve(
+     *     'subagent_id',
+     *     { session_id: 'session_id' },
+     *   );
+     * ```
+     */
+    retrieve(subagentID, params, options) {
+        const { session_id } = params;
+        return this._client.get(path `/agents/sessions/${session_id}/subagents/${subagentID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    list(sessionID, query = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList(path `/agents/sessions/${sessionID}/subagents`, (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+}
+Subagents.Items = Items$3;
+Subagents.Turns = Turns$1;
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+let Items$1 = class Items extends APIResource {
+    /**
+     * Lists items belonging to one root-agent turn, including its interactions with
+     * subagents. See
+     * [inspecting agent output](https://developers.openai.com/api/docs/guides/agents-api/observability).
+     *
+     * @example
+     * ```ts
+     * // Automatically fetches more pages as needed.
+     * for await (const agentSessionItem of client.beta.agents.sessions.turns.items.list(
+     *   'turn_id',
+     *   { session_id: 'session_id' },
+     * )) {
+     *   // ...
+     * }
+     * ```
+     */
+    list(turnID, params, options) {
+        const { session_id, ...query } = params;
+        return this._client.getAPIList(path `/agents/sessions/${session_id}/turns/${turnID}/items`, (ConversationCursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+};
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+class Turns extends APIResource {
+    constructor() {
+        super(...arguments);
+        this.items = new Items$1(this._client);
+    }
+    /**
+     * Retrieves a turn's current status, timestamps, usage, and error. Returns 404 if
+     * the turn does not belong to the session. See
+     * [session turns](https://developers.openai.com/api/docs/guides/agents-api/sessions/manage#inspect-session-turns).
+     *
+     * @example
+     * ```ts
+     * const turn =
+     *   await client.beta.agents.sessions.turns.retrieve(
+     *     'turn_id',
+     *     { session_id: 'session_id' },
+     *   );
+     * ```
+     */
+    retrieve(turnID, params, options) {
+        const { session_id } = params;
+        return this._client.get(path `/agents/sessions/${session_id}/turns/${turnID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    list(sessionID, query = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList(path `/agents/sessions/${sessionID}/turns`, (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+}
+Turns.Items = Items$1;
 
 var _TurnState_turnID, _TurnState_turnEnded, _TurnState_eventIDs, _TurnState_calls;
 /** Tracks one helper invocation's coordinator turn and duplicate deliveries.
@@ -47457,8 +49773,15 @@ class TurnState {
         return true;
     }
     /** Checks session termination after updating the selected turn state. */
-    terminal(event) {
-        return event.type === 'agent.session.failed' || (event.type === 'agent.session.idle' && __classPrivateFieldGet(this, _TurnState_turnEnded, "f"));
+    terminal(event, sessionID) {
+        const type = event.type;
+        return (event.type === 'agent.session.failed' ||
+            (event.type === 'agent.session.expired' && event.session.id === sessionID) ||
+            (type === 'agent.session.budget_reached' &&
+                'session' in event &&
+                event.session?.id === sessionID &&
+                (__classPrivateFieldGet(this, _TurnState_turnID, "f") === undefined || __classPrivateFieldGet(this, _TurnState_turnEnded, "f"))) ||
+            (event.type === 'agent.session.idle' && __classPrivateFieldGet(this, _TurnState_turnEnded, "f")));
     }
     /** Returns each tool call once for the full invocation, including subagent turns. */
     call(event) {
@@ -47476,7 +49799,10 @@ class TurnState {
 }
 _TurnState_turnID = new WeakMap(), _TurnState_turnEnded = new WeakMap(), _TurnState_eventIDs = new WeakMap(), _TurnState_calls = new WeakMap();
 
-var _AgentSessionStream_instances, _AgentSessionStream_consumed, _AgentSessionStream_stream, _AgentSessionStream_response, _AgentSessionStream_reading, _AgentSessionStream_sessions, _AgentSessionStream_sessionID, _AgentSessionStream_input, _AgentSessionStream_handlers, _AgentSessionStream_inputKey, _AgentSessionStream_options, _AgentSessionStream_iterate, _AgentSessionStream_result, _AgentSessionStream_checkAbort, _AgentSessionStream_abortError, _AgentSessionStream_wait, _AgentSessionStream_submit;
+/**
+ * Recognizes supported content blocks without confusing JSON business data with content.
+ * @internal
+ */
 function isInputContent(value) {
     if (!isObj(value)) {
         return false;
@@ -47494,6 +49820,19 @@ function isInputContent(value) {
     }
     return hasOwn(content, 'type') && hasOwn(content, field) && typeof content[field] === 'string';
 }
+/** Distinguish explicit failures from ordinary JSON across ESM and CJS imports. @internal */
+const failureReason = Symbol.for('openai.beta.agents.toolFailure');
+
+/** @internal */
+const toolStages = Symbol.for('openai.beta.agents.toolStages');
+/** Opt in to receiving call identity without changing existing callbacks' arguments. @internal */
+const toolContext = Symbol.for('openai.beta.agents.toolContext');
+/** @internal */
+function acceptsToolContext(handler) {
+    return Object.getOwnPropertyDescriptor(handler, toolContext)?.value === true;
+}
+
+var _AgentToolDispatcher_instances, _AgentToolDispatcher_handlers, _AgentToolDispatcher_options, _AgentToolDispatcher_sessions, _AgentToolDispatcher_controller, _AgentToolDispatcher_onToolError, _AgentToolDispatcher_result, _AgentToolDispatcher_checkAbort, _AgentToolDispatcher_abortError, _AgentToolDispatcher_wait, _AgentToolDispatcher_submit;
 function normalizedOutput(value) {
     if (value === null) {
         return null;
@@ -47503,8 +49842,26 @@ function normalizedOutput(value) {
     }
     throw new OpenAIError('Tool output must be text, content, a JSON object, or null');
 }
+function failedToolResult(call, error) {
+    return {
+        type: 'agent.session.input.tool_result',
+        turn_id: call.turn_id,
+        call_id: call.call_id,
+        success: false,
+        error,
+    };
+}
 // oxlint-disable-next-line anti-slop/no-object-parameters -- The public AgentToolOutput contract accepts arbitrary JSON-serializable object results.
 function toolResult(call, value) {
+    const failure = isObj(value) && Object.getOwnPropertyDescriptor(value, failureReason);
+    if (failure) {
+        const message = failure.value;
+        // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Only a literal string from the handler may cross the model-visible error boundary.
+        if (typeof message !== 'string') {
+            throw new OpenAIError('A tool failure message must be a string');
+        }
+        return failedToolResult(call, message);
+    }
     const output = isObj(value) ? JSON.stringify(value) : value;
     // Detect unserializable callback results inside the redacted failure boundary.
     const serialized = JSON.stringify(output);
@@ -47519,6 +49876,531 @@ function toolResult(call, value) {
         output: normalizedOutput(typeof output === 'string' ? output : JSON.parse(serialized)),
     };
 }
+/** Shared local function dispatch for creation and follow-up streams. @internal */
+class AgentToolDispatcher {
+    constructor(sessions, handlers, controller, options, onToolError) {
+        _AgentToolDispatcher_instances.add(this);
+        _AgentToolDispatcher_handlers.set(this, void 0);
+        _AgentToolDispatcher_options.set(this, void 0);
+        _AgentToolDispatcher_sessions.set(this, void 0);
+        _AgentToolDispatcher_controller.set(this, void 0);
+        _AgentToolDispatcher_onToolError.set(this, void 0);
+        __classPrivateFieldSet(this, _AgentToolDispatcher_sessions, sessions);
+        __classPrivateFieldSet(this, _AgentToolDispatcher_controller, controller);
+        __classPrivateFieldSet(this, _AgentToolDispatcher_onToolError, onToolError);
+        __classPrivateFieldSet(this, _AgentToolDispatcher_handlers, new Map(Object.entries(handlers)));
+        const headers = buildHeaders([options?.headers]);
+        headers.values.delete('idempotency-key');
+        headers.nulls.delete('idempotency-key');
+        const { idempotencyKey: _key, ...rest } = options ?? {};
+        __classPrivateFieldSet(this, _AgentToolDispatcher_options, { ...rest, headers, signal: controller.signal });
+    }
+    canHandle(name) {
+        return typeof __classPrivateFieldGet(this, _AgentToolDispatcher_handlers, "f").get(name) === 'function';
+    }
+    /** Capture routing and arguments before the caller can mutate the yielded event. */
+    prepare(call, sessionID) {
+        const handler = call && __classPrivateFieldGet(this, _AgentToolDispatcher_handlers, "f").get(call.name);
+        if (!call || typeof handler !== 'function') {
+            return;
+        }
+        if (!sessionID) {
+            throw new OpenAIError('Tool call received before the session creation event');
+        }
+        const snapshot = structuredClone(call);
+        return async () => {
+            __classPrivateFieldGet(this, _AgentToolDispatcher_instances, "m", _AgentToolDispatcher_checkAbort).call(this);
+            const result = await __classPrivateFieldGet(this, _AgentToolDispatcher_instances, "m", _AgentToolDispatcher_result).call(this, snapshot, handler, sessionID);
+            __classPrivateFieldGet(this, _AgentToolDispatcher_instances, "m", _AgentToolDispatcher_checkAbort).call(this);
+            await __classPrivateFieldGet(this, _AgentToolDispatcher_instances, "m", _AgentToolDispatcher_submit).call(this, sessionID, result);
+        };
+    }
+}
+_AgentToolDispatcher_handlers = new WeakMap(), _AgentToolDispatcher_options = new WeakMap(), _AgentToolDispatcher_sessions = new WeakMap(), _AgentToolDispatcher_controller = new WeakMap(), _AgentToolDispatcher_onToolError = new WeakMap(), _AgentToolDispatcher_instances = new WeakSet(), _AgentToolDispatcher_result = async function _AgentToolDispatcher_result(call, handler, sessionID) {
+    const context = Object.freeze({
+        tool_name: call.name,
+        session_id: sessionID,
+        turn_id: call.turn_id,
+        call_id: call.call_id,
+    });
+    let stage = 'arguments';
+    try {
+        const args = typeof call.arguments === 'string' ? JSON.parse(call.arguments) : call.arguments;
+        if (!isObj(args)) {
+            throw new OpenAIError('Function arguments must be a JSON object');
+        }
+        stage = 'execution';
+        // SAFETY: Arguments were parsed as JSON and checked to be a non-null non-array object before invoking the handler.
+        const arguments_ = args;
+        const output = await __classPrivateFieldGet(this, _AgentToolDispatcher_instances, "m", _AgentToolDispatcher_wait).call(this, () => {
+            if (acceptsToolContext(handler)) {
+                return handler(arguments_, context);
+            }
+            if (__classPrivateFieldGet(this, _AgentToolDispatcher_onToolError, "f") && handler[toolStages]) {
+                return handler(arguments_, (value) => {
+                    stage = value;
+                });
+            }
+            return handler(arguments_);
+        });
+        stage = 'output';
+        return toolResult(call, output);
+    }
+    catch (error) {
+        __classPrivateFieldGet(this, _AgentToolDispatcher_instances, "m", _AgentToolDispatcher_checkAbort).call(this);
+        if (__classPrivateFieldGet(this, _AgentToolDispatcher_onToolError, "f")) {
+            const failure = Object.freeze({ ...context, error, stage });
+            try {
+                await __classPrivateFieldGet(this, _AgentToolDispatcher_instances, "m", _AgentToolDispatcher_wait).call(this, () => __classPrivateFieldGet(this, _AgentToolDispatcher_onToolError, "f")?.call(this, failure));
+            }
+            catch {
+                // Observers must not prevent the original sanitized tool failure from being submitted.
+                __classPrivateFieldGet(this, _AgentToolDispatcher_instances, "m", _AgentToolDispatcher_checkAbort).call(this);
+            }
+        }
+        return failedToolResult(call, 'Tool handler failed.');
+    }
+}, _AgentToolDispatcher_checkAbort = function _AgentToolDispatcher_checkAbort() {
+    if (__classPrivateFieldGet(this, _AgentToolDispatcher_controller, "f").signal.aborted) {
+        throw __classPrivateFieldGet(this, _AgentToolDispatcher_instances, "m", _AgentToolDispatcher_abortError).call(this);
+    }
+}, _AgentToolDispatcher_abortError = function _AgentToolDispatcher_abortError() {
+    const error = new APIUserAbortError();
+    Object.defineProperty(error, 'cause', {
+        value: __classPrivateFieldGet(this, _AgentToolDispatcher_controller, "f").signal.reason,
+        writable: true,
+        configurable: true,
+    });
+    return error;
+}, _AgentToolDispatcher_wait = async function _AgentToolDispatcher_wait(action) {
+    let onAbort;
+    // oxlint-disable-next-line promise/avoid-new -- Bridge the caller's AbortSignal while a handler or registration delay is pending.
+    const aborted = new Promise((_resolve, reject) => {
+        onAbort = () => reject(__classPrivateFieldGet(this, _AgentToolDispatcher_instances, "m", _AgentToolDispatcher_abortError).call(this));
+        __classPrivateFieldGet(this, _AgentToolDispatcher_controller, "f").signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+        __classPrivateFieldGet(this, _AgentToolDispatcher_instances, "m", _AgentToolDispatcher_checkAbort).call(this);
+        // Capture synchronous throws before racing cancellation, so both promises
+        // always have rejection handlers even if the callback aborts and throws.
+        const invoke = async () => await action();
+        return await Promise.race([invoke(), aborted]);
+    }
+    finally {
+        if (onAbort) {
+            __classPrivateFieldGet(this, _AgentToolDispatcher_controller, "f").signal.removeEventListener('abort', onAbort);
+        }
+    }
+}, _AgentToolDispatcher_submit = async function _AgentToolDispatcher_submit(sessionID, result, key = uuid4(), attempt = 0) {
+    __classPrivateFieldGet(this, _AgentToolDispatcher_instances, "m", _AgentToolDispatcher_checkAbort).call(this);
+    try {
+        await __classPrivateFieldGet(this, _AgentToolDispatcher_sessions, "f").events.create(sessionID, { events: [result], 'Idempotency-Key': key }, __classPrivateFieldGet(this, _AgentToolDispatcher_options, "f"));
+    }
+    catch (error) {
+        const delay = [100, 300, 600][attempt];
+        if (delay === undefined ||
+            !(error instanceof BadRequestError) ||
+            error.code !== 'invalid_request_error' ||
+            !error.error ||
+            !('message' in error.error) ||
+            error.error.message !== `Unknown pending tool call: ${result.call_id}`) {
+            throw error;
+        }
+        let timer;
+        try {
+            await __classPrivateFieldGet(this, _AgentToolDispatcher_instances, "m", _AgentToolDispatcher_wait).call(this, () => 
+            // oxlint-disable-next-line promise/avoid-new -- Own the registration timer so cancellation clears it promptly.
+            new Promise((resolve) => {
+                timer = setTimeout(resolve, delay);
+            }));
+        }
+        finally {
+            if (timer !== undefined) {
+                clearTimeout(timer);
+            }
+        }
+        await __classPrivateFieldGet(this, _AgentToolDispatcher_instances, "m", _AgentToolDispatcher_submit).call(this, sessionID, result, key, attempt + 1);
+    }
+};
+
+/** Joins output_text blocks in content order, without filtering phase, fetching, or mutating the message. */
+function outputText(message) {
+    return message.content.map((block) => (block.type === 'output_text' ? block.text : '')).join('');
+}
+
+/** Beta: the completed final assistant messages from one hosted root turn. */
+class AgentTurnResult {
+    constructor(turn, messages) {
+        this.turn = turn;
+        this.messages = messages;
+    }
+    get session_id() {
+        return this.turn.session_id;
+    }
+    get turn_id() {
+        return this.turn.id;
+    }
+    get output_text() {
+        return this.messages.map(outputText).join('');
+    }
+}
+
+/** Beta: a completed hosted turn whose output passed the local parser. */
+class ParsedAgentTurnResult extends AgentTurnResult {
+    constructor(result, parsed) {
+        super(result.turn, result.messages);
+        this.raw_result = result;
+        this.output_parsed = parsed;
+    }
+}
+
+var _AgentOutputParseError_rawResult;
+/** Beta: hosted execution completed, but local output parsing failed. */
+class AgentOutputParseError extends OpenAIError {
+    constructor(result) {
+        super('The completed agent output could not be parsed');
+        this.name = 'AgentOutputParseError';
+        _AgentOutputParseError_rawResult.set(this, void 0);
+        __classPrivateFieldSet(this, _AgentOutputParseError_rawResult, result);
+    }
+    /** Inspect the completed output explicitly; ordinary error logging omits it. */
+    get raw_result() {
+        return __classPrivateFieldGet(this, _AgentOutputParseError_rawResult, "f");
+    }
+}
+_AgentOutputParseError_rawResult = new WeakMap();
+
+/** @internal */
+function parseAgentResult(result, format) {
+    try {
+        if (!format) {
+            // SAFETY: Absent formats use the default never/raw overload.
+            return result;
+        }
+        let first;
+        for (const message of result.messages) {
+            for (const content of message.content) {
+                if (content.type === 'output_text') {
+                    const value = format.$parseRaw(content.text);
+                    first ?? (first = { value });
+                }
+            }
+        }
+        if (!first) {
+            throw new AgentOutputParseError(result);
+        }
+        // SAFETY: Callers preserve the format's inferred T.
+        return new ParsedAgentTurnResult(result, first.value);
+    }
+    catch {
+        throw new AgentOutputParseError(result);
+    }
+}
+// Inspect only JSON-visible data fields; leave getters and inherited values to normal serialization.
+function ownJSONValue(object, key) {
+    const descriptor = object && Object.getOwnPropertyDescriptor(object, key);
+    // SAFETY: The own data descriptor corresponds to the requested property in T.
+    return descriptor?.enumerable && 'value' in descriptor ? descriptor.value : undefined;
+}
+/** @internal */
+function agentFormatParser(format) {
+    if (!format) {
+        return undefined;
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(format, '$parseRaw');
+    // oxlint-disable-next-line anti-slop/no-runtime-typeof -- An own parser data property is the explicit opt-in marker.
+    if (!descriptor || !('value' in descriptor) || typeof descriptor.value !== 'function') {
+        return undefined;
+    }
+    // SAFETY: Inspect the schema data descriptor without evaluating a caller getter; validate its discriminator below.
+    const schema = ownJSONValue(format, 'schema');
+    if (ownJSONValue(format, 'type') !== 'json_schema' || !schema) {
+        throw new OpenAIError('Typed agent formats require own enumerable type and schema data properties');
+    }
+    // SAFETY: The own descriptor was checked for a callable parser; retain its receiver and never reread the property.
+    const parse = descriptor.value;
+    return { type: 'json_schema', schema, $parseRaw: (text) => parse.call(format, text) };
+}
+// Materialize JSON-visible envelope getters once without evaluating unrelated properties.
+function snapshotJSONProperty(object, key, capture = (value) => value) {
+    const descriptor = Object.getOwnPropertyDescriptor(object, key);
+    if (!descriptor?.enumerable) {
+        return object;
+    }
+    const value = capture(object[key]);
+    if ('value' in descriptor && value === descriptor.value) {
+        return object;
+    }
+    // SAFETY: Preserve the original properties/prototype, replacing only this captured property's value.
+    return Object.create(Object.getPrototypeOf(object), {
+        ...Object.getOwnPropertyDescriptors(object),
+        [key]: { value, enumerable: true, configurable: descriptor.configurable, writable: true },
+    });
+}
+/** @internal */
+function captureAgentOutput(input, options) {
+    const body = snapshotJSONProperty(input, 'agent', (agent) => agent
+        ? snapshotJSONProperty(agent, 'text', (text) => (text ? snapshotJSONProperty(text, 'format') : text))
+        : agent);
+    const agent = ownJSONValue(body, 'agent');
+    const text = ownJSONValue(agent, 'text');
+    const format = agentFormatParser(ownJSONValue(text, 'format'));
+    if (!format) {
+        return { body, options };
+    }
+    const schema = structuredClone(format.schema);
+    for (const envelope of [body, agent, text]) {
+        if (envelope && 'toJSON' in envelope) {
+            throw new OpenAIError('Typed agent requests cannot customize body, agent, or text serialization');
+        }
+    }
+    // Snapshot options once, matching the own enumerable fields native request spreading uses.
+    const capturedOptions = { ...options };
+    if (ownJSONValue(capturedOptions, 'body') !== undefined) {
+        throw new OpenAIError('Typed agent requests cannot override the body in request options');
+    }
+    delete capturedOptions.body;
+    return {
+        options: capturedOptions,
+        body: {
+            ...body,
+            agent: {
+                ...agent,
+                text: { ...text, format: { type: 'json_schema', schema } },
+            },
+        },
+        format,
+    };
+}
+/** @internal */
+async function parseAgentResultPromise(result, format) {
+    return parseAgentResult(await result, format);
+}
+
+/** Beta: final collection failed; partial state is evidence, not a successful result. */
+class AgentTurnResultError extends OpenAIError {
+    constructor(reason, session_id, turn, messages, required_actions = [], cause) {
+        super(`Could not collect the agent turn result: ${reason}`);
+        this.name = 'AgentTurnResultError';
+        this.reason = reason;
+        this.session_id = session_id;
+        this.turn = turn;
+        this.messages = messages;
+        this.required_actions = required_actions;
+        this.cause = cause;
+    }
+    get turn_id() {
+        return this.turn?.id;
+    }
+}
+
+var _AgentTurnResultCollector_instances, _AgentTurnResultCollector_sessionID, _AgentTurnResultCollector_turn, _AgentTurnResultCollector_messages, _AgentTurnResultCollector_requiredActions, _AgentTurnResultCollector_checkedActionsFor, _AgentTurnResultCollector_sessionFailed, _AgentTurnResultCollector_terminal, _AgentTurnResultCollector_idle, _AgentTurnResultCollector_acceptTurn, _AgentTurnResultCollector_acceptOutput, _AgentTurnResultCollector_finalMessages;
+/** Accumulates completed items independently of transport and tool execution.
+ * @internal
+ */
+class AgentTurnResultCollector {
+    constructor(sessionID) {
+        _AgentTurnResultCollector_instances.add(this);
+        _AgentTurnResultCollector_sessionID.set(this, void 0);
+        _AgentTurnResultCollector_turn.set(this, void 0);
+        _AgentTurnResultCollector_messages.set(this, new Map());
+        _AgentTurnResultCollector_requiredActions.set(this, []);
+        _AgentTurnResultCollector_checkedActionsFor.set(this, void 0);
+        _AgentTurnResultCollector_sessionFailed.set(this, false);
+        _AgentTurnResultCollector_terminal.set(this, false);
+        _AgentTurnResultCollector_idle.set(this, false);
+        __classPrivateFieldSet(this, _AgentTurnResultCollector_sessionID, sessionID);
+    }
+    accept(event) {
+        if (this.ready) {
+            return;
+        }
+        if ('session' in event && event.session) {
+            __classPrivateFieldSet(this, _AgentTurnResultCollector_sessionID, __classPrivateFieldGet(this, _AgentTurnResultCollector_sessionID, "f") ?? event.session.id);
+            __classPrivateFieldSet(this, _AgentTurnResultCollector_requiredActions, structuredClone(event.session.required_actions ?? []));
+            __classPrivateFieldSet(this, _AgentTurnResultCollector_checkedActionsFor, undefined);
+            __classPrivateFieldSet(this, _AgentTurnResultCollector_sessionFailed, __classPrivateFieldGet(this, _AgentTurnResultCollector_sessionFailed, "f") || event.type === 'agent.session.failed');
+            const type = event.type;
+            __classPrivateFieldSet(this, _AgentTurnResultCollector_idle, __classPrivateFieldGet(this, _AgentTurnResultCollector_idle, "f") || ((event.type === 'agent.session.idle' && __classPrivateFieldGet(this, _AgentTurnResultCollector_terminal, "f")) ||
+                (type === 'agent.session.budget_reached' &&
+                    event.session.id === __classPrivateFieldGet(this, _AgentTurnResultCollector_sessionID, "f") &&
+                    (!__classPrivateFieldGet(this, _AgentTurnResultCollector_turn, "f") || __classPrivateFieldGet(this, _AgentTurnResultCollector_terminal, "f")))));
+        }
+        if (event.type === 'agent.session.turn.created' && event.turn.subagent_id === null && !__classPrivateFieldGet(this, _AgentTurnResultCollector_turn, "f")) {
+            __classPrivateFieldSet(this, _AgentTurnResultCollector_turn, structuredClone(event.turn));
+            __classPrivateFieldSet(this, _AgentTurnResultCollector_sessionID, event.turn.session_id);
+        }
+        let turnID = 'turn_id' in event ? event.turn_id : undefined;
+        if ('item' in event) {
+            turnID = event.item.turn_id;
+        }
+        if (!__classPrivateFieldGet(this, _AgentTurnResultCollector_turn, "f") || turnID !== __classPrivateFieldGet(this, _AgentTurnResultCollector_turn, "f").id) {
+            return;
+        }
+        __classPrivateFieldGet(this, _AgentTurnResultCollector_instances, "m", _AgentTurnResultCollector_acceptTurn).call(this, event);
+    }
+    error(reason, cause) {
+        return new AgentTurnResultError(reason, __classPrivateFieldGet(this, _AgentTurnResultCollector_sessionID, "f"), __classPrivateFieldGet(this, _AgentTurnResultCollector_turn, "f"), __classPrivateFieldGet(this, _AgentTurnResultCollector_instances, "m", _AgentTurnResultCollector_finalMessages).call(this), __classPrivateFieldGet(this, _AgentTurnResultCollector_requiredActions, "f"), cause);
+    }
+    checkAction(canHandle) {
+        if (__classPrivateFieldGet(this, _AgentTurnResultCollector_sessionFailed, "f") || __classPrivateFieldGet(this, _AgentTurnResultCollector_turn, "f")?.status === 'failed') {
+            throw this.error('failed');
+        }
+        if (__classPrivateFieldGet(this, _AgentTurnResultCollector_turn, "f")?.status === 'cancelled') {
+            throw this.error('cancelled');
+        }
+        // Handler registries are fixed for a stream; recheck only when the snapshot or predicate changes.
+        if (__classPrivateFieldGet(this, _AgentTurnResultCollector_checkedActionsFor, "f") === canHandle) {
+            return;
+        }
+        if (__classPrivateFieldGet(this, _AgentTurnResultCollector_requiredActions, "f").some((action) => action.type !== 'function_call' || !canHandle(action.name))) {
+            throw this.error('requires_action');
+        }
+        __classPrivateFieldSet(this, _AgentTurnResultCollector_checkedActionsFor, canHandle);
+    }
+    get ready() {
+        return __classPrivateFieldGet(this, _AgentTurnResultCollector_idle, "f");
+    }
+    release() {
+        __classPrivateFieldGet(this, _AgentTurnResultCollector_messages, "f").clear();
+        __classPrivateFieldSet(this, _AgentTurnResultCollector_requiredActions, []);
+        __classPrivateFieldSet(this, _AgentTurnResultCollector_checkedActionsFor, undefined);
+    }
+    finish() {
+        this.checkAction(() => this.ready);
+        if (!__classPrivateFieldGet(this, _AgentTurnResultCollector_terminal, "f") || __classPrivateFieldGet(this, _AgentTurnResultCollector_turn, "f")?.status !== 'completed' || !__classPrivateFieldGet(this, _AgentTurnResultCollector_idle, "f")) {
+            throw this.error('observation');
+        }
+        return new AgentTurnResult(__classPrivateFieldGet(this, _AgentTurnResultCollector_turn, "f"), __classPrivateFieldGet(this, _AgentTurnResultCollector_instances, "m", _AgentTurnResultCollector_finalMessages).call(this));
+    }
+}
+_AgentTurnResultCollector_sessionID = new WeakMap(), _AgentTurnResultCollector_turn = new WeakMap(), _AgentTurnResultCollector_messages = new WeakMap(), _AgentTurnResultCollector_requiredActions = new WeakMap(), _AgentTurnResultCollector_checkedActionsFor = new WeakMap(), _AgentTurnResultCollector_sessionFailed = new WeakMap(), _AgentTurnResultCollector_terminal = new WeakMap(), _AgentTurnResultCollector_idle = new WeakMap(), _AgentTurnResultCollector_instances = new WeakSet(), _AgentTurnResultCollector_acceptTurn = function _AgentTurnResultCollector_acceptTurn(event) {
+    if ('turn' in event) {
+        __classPrivateFieldSet(this, _AgentTurnResultCollector_turn, structuredClone(event.turn));
+        __classPrivateFieldSet(this, _AgentTurnResultCollector_terminal, __classPrivateFieldGet(this, _AgentTurnResultCollector_terminal, "f") || (event.type === 'agent.session.turn.completed' ||
+            event.type === 'agent.session.turn.failed' ||
+            event.type === 'agent.session.turn.cancelled'));
+    }
+    __classPrivateFieldGet(this, _AgentTurnResultCollector_instances, "m", _AgentTurnResultCollector_acceptOutput).call(this, event);
+}, _AgentTurnResultCollector_acceptOutput = function _AgentTurnResultCollector_acceptOutput(event) {
+    if (event.type !== 'agent.session.turn.item.done' ||
+        event.item.type !== 'message' ||
+        event.item.status !== 'completed' ||
+        event.item.phase === 'commentary' ||
+        __classPrivateFieldGet(this, _AgentTurnResultCollector_messages, "f").has(event.item.id)) {
+        return;
+    }
+    __classPrivateFieldGet(this, _AgentTurnResultCollector_messages, "f").set(event.item.id, { index: event.output_index, message: structuredClone(event.item) });
+}, _AgentTurnResultCollector_finalMessages = function _AgentTurnResultCollector_finalMessages() {
+    return ([...__classPrivateFieldGet(this, _AgentTurnResultCollector_messages, "f").values()]
+        // oxlint-disable-next-line unicorn/no-array-sort -- Sort a fresh array; ES2020 declarations do not include toSorted.
+        .sort((a, b) => a.index - b.index)
+        .map(({ message }) => message));
+};
+
+var _ResultCollection_instances, _ResultCollection_iterator, _ResultCollection_ended, _ResultCollection_enabled, _ResultCollection_uncollectedEvents, _ResultCollection_error, _ResultCollection_result, _ResultCollection_source, _ResultCollection_signal, _ResultCollection_canHandle, _ResultCollection_observe, _ResultCollection_collect;
+/** Shares collection between a raw creation stream and the follow-up helper.
+ * @internal
+ */
+class ResultCollection {
+    constructor(source, canHandle = () => false, sessionID, signal) {
+        _ResultCollection_instances.add(this);
+        _ResultCollection_iterator.set(this, void 0);
+        _ResultCollection_ended.set(this, false);
+        _ResultCollection_enabled.set(this, false);
+        _ResultCollection_uncollectedEvents.set(this, false);
+        _ResultCollection_error.set(this, void 0);
+        _ResultCollection_result.set(this, void 0);
+        _ResultCollection_source.set(this, void 0);
+        _ResultCollection_signal.set(this, void 0);
+        _ResultCollection_canHandle.set(this, void 0);
+        __classPrivateFieldSet(this, _ResultCollection_source, source);
+        __classPrivateFieldSet(this, _ResultCollection_signal, signal);
+        __classPrivateFieldSet(this, _ResultCollection_canHandle, canHandle);
+        this.collector = new AgentTurnResultCollector(sessionID);
+    }
+    enable() {
+        if (!__classPrivateFieldGet(this, _ResultCollection_enabled, "f") && __classPrivateFieldGet(this, _ResultCollection_uncollectedEvents, "f")) {
+            throw new OpenAIError('Call withResultCollection() before consuming events, or call finalResult() on a fresh stream.');
+        }
+        __classPrivateFieldSet(this, _ResultCollection_enabled, true);
+    }
+    iterate() {
+        if (__classPrivateFieldGet(this, _ResultCollection_iterator, "f")) {
+            throw new OpenAIError('An agent result stream can only be consumed once');
+        }
+        return (__classPrivateFieldSet(this, _ResultCollection_iterator, __classPrivateFieldGet(this, _ResultCollection_instances, "m", _ResultCollection_observe).call(this)));
+    }
+    finalResult() {
+        return (__classPrivateFieldSet(this, _ResultCollection_result, __classPrivateFieldGet(this, _ResultCollection_result, "f") ?? __classPrivateFieldGet(this, _ResultCollection_instances, "m", _ResultCollection_collect).call(this)));
+    }
+}
+_ResultCollection_iterator = new WeakMap(), _ResultCollection_ended = new WeakMap(), _ResultCollection_enabled = new WeakMap(), _ResultCollection_uncollectedEvents = new WeakMap(), _ResultCollection_error = new WeakMap(), _ResultCollection_result = new WeakMap(), _ResultCollection_source = new WeakMap(), _ResultCollection_signal = new WeakMap(), _ResultCollection_canHandle = new WeakMap(), _ResultCollection_instances = new WeakSet(), _ResultCollection_observe = async function* _ResultCollection_observe() {
+    const iterator = __classPrivateFieldGet(this, _ResultCollection_source, "f").call(this);
+    let done = false;
+    try {
+        while (true) {
+            // oxlint-disable-next-line no-await-in-loop -- Pull the single-use stream sequentially.
+            const next = await iterator.next();
+            if (next.done) {
+                done = true;
+                return;
+            }
+            if (__classPrivateFieldGet(this, _ResultCollection_enabled, "f")) {
+                this.collector.accept(next.value);
+            }
+            else {
+                __classPrivateFieldSet(this, _ResultCollection_uncollectedEvents, true, "f");
+            }
+            yield next.value;
+        }
+    }
+    catch (error) {
+        if (__classPrivateFieldGet(this, _ResultCollection_enabled, "f")) {
+            __classPrivateFieldSet(this, _ResultCollection_error, error);
+        }
+        throw error;
+    }
+    finally {
+        __classPrivateFieldSet(this, _ResultCollection_ended, true);
+        if (!done) {
+            await iterator.return?.();
+        }
+    }
+}, _ResultCollection_collect = async function _ResultCollection_collect() {
+    this.enable();
+    try {
+        const iterator = __classPrivateFieldGet(this, _ResultCollection_iterator, "f") ?? this.iterate();
+        while (!__classPrivateFieldGet(this, _ResultCollection_ended, "f") && !this.collector.ready) {
+            this.collector.checkAction(__classPrivateFieldGet(this, _ResultCollection_canHandle, "f"));
+            // oxlint-disable-next-line no-await-in-loop -- Each event can dispatch tools before the next pull.
+            const next = await iterator.next();
+            if (next.done) {
+                break;
+            }
+        }
+        if (__classPrivateFieldGet(this, _ResultCollection_error, "f") !== undefined && !this.collector.ready) {
+            throw __classPrivateFieldGet(this, _ResultCollection_error, "f");
+        }
+        if (!this.collector.ready && __classPrivateFieldGet(this, _ResultCollection_signal, "f")?.aborted) {
+            throw this.collector.error('observation', __classPrivateFieldGet(this, _ResultCollection_signal, "f").reason);
+        }
+        return this.collector.finish();
+    }
+    catch (error) {
+        throw error instanceof AgentTurnResultError ? error : this.collector.error('observation', error);
+    }
+    finally {
+        try {
+            await __classPrivateFieldGet(this, _ResultCollection_iterator, "f")?.return();
+        }
+        finally {
+            this.collector.release();
+        }
+    }
+};
+
+var _AgentSessionStream_instances, _AgentSessionStream_consumed, _AgentSessionStream_format, _AgentSessionStream_parsedResult, _AgentSessionStream_collection, _AgentSessionStream_stream, _AgentSessionStream_response, _AgentSessionStream_reading, _AgentSessionStream_sessions, _AgentSessionStream_sessionID, _AgentSessionStream_input, _AgentSessionStream_dispatcher, _AgentSessionStream_inputKey, _AgentSessionStream_assumeIdle, _AgentSessionStream_options, _AgentSessionStream_iterate, _AgentSessionStream_checkAbort, _AgentSessionStream_abortError;
 async function cancelBody(response) {
     try {
         await response?.body?.cancel();
@@ -47547,14 +50429,18 @@ class AgentSessionStream {
         /** Aborts local requests and iteration without cancelling the backend turn. */
         this.controller = new AbortController();
         _AgentSessionStream_consumed.set(this, false);
+        _AgentSessionStream_format.set(this, void 0);
+        _AgentSessionStream_parsedResult.set(this, void 0);
+        _AgentSessionStream_collection.set(this, void 0);
         _AgentSessionStream_stream.set(this, void 0);
         _AgentSessionStream_response.set(this, void 0);
         _AgentSessionStream_reading.set(this, false);
         _AgentSessionStream_sessions.set(this, void 0);
         _AgentSessionStream_sessionID.set(this, void 0);
         _AgentSessionStream_input.set(this, void 0);
-        _AgentSessionStream_handlers.set(this, void 0);
+        _AgentSessionStream_dispatcher.set(this, void 0);
         _AgentSessionStream_inputKey.set(this, void 0);
+        _AgentSessionStream_assumeIdle.set(this, void 0);
         _AgentSessionStream_options.set(this, void 0);
         const input = typeof params.input === 'string'
             ? [{ role: 'user', content: [{ type: 'input_text', text: params.input }] }]
@@ -47562,10 +50448,14 @@ class AgentSessionStream {
         if (params.input.length === 0) {
             throw new OpenAIError('input must not be empty');
         }
+        __classPrivateFieldSet(this, _AgentSessionStream_format, agentFormatParser(params.outputFormat));
+        if (params.outputFormat && !__classPrivateFieldGet(this, _AgentSessionStream_format, "f")) {
+            throw new OpenAIError('outputFormat must have its own parser function');
+        }
         __classPrivateFieldSet(this, _AgentSessionStream_sessions, sessions);
         __classPrivateFieldSet(this, _AgentSessionStream_sessionID, sessionID);
+        __classPrivateFieldSet(this, _AgentSessionStream_assumeIdle, params.assumeIdle === true);
         __classPrivateFieldSet(this, _AgentSessionStream_input, { type: 'agent.session.input.message', input });
-        __classPrivateFieldSet(this, _AgentSessionStream_handlers, new Map(Object.entries(params.toolHandlers ?? {})));
         const headers = buildHeaders([options?.headers]);
         __classPrivateFieldSet(this, _AgentSessionStream_inputKey, headers.nulls.has('idempotency-key')
             ? undefined
@@ -47577,6 +50467,8 @@ class AgentSessionStream {
         headers.nulls.delete('idempotency-key');
         const { idempotencyKey: _key, ...rest } = options ?? {};
         __classPrivateFieldSet(this, _AgentSessionStream_options, { ...rest, headers });
+        __classPrivateFieldSet(this, _AgentSessionStream_dispatcher, new AgentToolDispatcher(sessions, params.toolHandlers ?? {}, this.controller, __classPrivateFieldGet(this, _AgentSessionStream_options, "f"), params.onToolError));
+        __classPrivateFieldSet(this, _AgentSessionStream_collection, new ResultCollection(() => __classPrivateFieldGet(this, _AgentSessionStream_instances, "m", _AgentSessionStream_iterate).call(this), (name) => __classPrivateFieldGet(this, _AgentSessionStream_dispatcher, "f").canHandle(name), sessionID));
     }
     /** Closes local requests without cancelling the turn; an optional reason becomes the abort error's cause. */
     abort(reason) {
@@ -47587,12 +50479,21 @@ class AgentSessionStream {
         }
     }
     /** Starts iteration once; use for await to ensure early exits close the connection. */
-    [(_AgentSessionStream_consumed = new WeakMap(), _AgentSessionStream_stream = new WeakMap(), _AgentSessionStream_response = new WeakMap(), _AgentSessionStream_reading = new WeakMap(), _AgentSessionStream_sessions = new WeakMap(), _AgentSessionStream_sessionID = new WeakMap(), _AgentSessionStream_input = new WeakMap(), _AgentSessionStream_handlers = new WeakMap(), _AgentSessionStream_inputKey = new WeakMap(), _AgentSessionStream_options = new WeakMap(), _AgentSessionStream_instances = new WeakSet(), Symbol.asyncIterator)]() {
+    [(_AgentSessionStream_consumed = new WeakMap(), _AgentSessionStream_format = new WeakMap(), _AgentSessionStream_parsedResult = new WeakMap(), _AgentSessionStream_collection = new WeakMap(), _AgentSessionStream_stream = new WeakMap(), _AgentSessionStream_response = new WeakMap(), _AgentSessionStream_reading = new WeakMap(), _AgentSessionStream_sessions = new WeakMap(), _AgentSessionStream_sessionID = new WeakMap(), _AgentSessionStream_input = new WeakMap(), _AgentSessionStream_dispatcher = new WeakMap(), _AgentSessionStream_inputKey = new WeakMap(), _AgentSessionStream_assumeIdle = new WeakMap(), _AgentSessionStream_options = new WeakMap(), _AgentSessionStream_instances = new WeakSet(), Symbol.asyncIterator)]() {
         if (__classPrivateFieldGet(this, _AgentSessionStream_consumed, "f")) {
             throw new OpenAIError('An AgentSessionStream can only be consumed once');
         }
         __classPrivateFieldSet(this, _AgentSessionStream_consumed, true);
-        return __classPrivateFieldGet(this, _AgentSessionStream_instances, "m", _AgentSessionStream_iterate).call(this);
+        return __classPrivateFieldGet(this, _AgentSessionStream_collection, "f").iterate();
+    }
+    /** Beta: opt into retaining completed final messages before iterating progress events. */
+    withResultCollection() {
+        __classPrivateFieldGet(this, _AgentSessionStream_collection, "f").enable();
+        return this;
+    }
+    /** Beta: drain this turn, dispatch registered tools, and collect its final assistant messages. */
+    finalResult() {
+        return (__classPrivateFieldSet(this, _AgentSessionStream_parsedResult, __classPrivateFieldGet(this, _AgentSessionStream_parsedResult, "f") ?? parseAgentResultPromise(__classPrivateFieldGet(this, _AgentSessionStream_collection, "f").finalResult(), __classPrivateFieldGet(this, _AgentSessionStream_format, "f"))));
     }
 }
 _AgentSessionStream_iterate = async function* _AgentSessionStream_iterate() {
@@ -47607,11 +50508,13 @@ _AgentSessionStream_iterate = async function* _AgentSessionStream_iterate() {
             this.abort(externalSignal.reason);
         }
         __classPrivateFieldGet(this, _AgentSessionStream_instances, "m", _AgentSessionStream_checkAbort).call(this);
-        const session = await __classPrivateFieldGet(this, _AgentSessionStream_sessions, "f").retrieve(__classPrivateFieldGet(this, _AgentSessionStream_sessionID, "f"), options);
-        if (session.status !== 'idle') {
-            throw new OpenAIError('sessions.stream requires an idle session; use sessions.events.stream for active sessions');
+        if (!__classPrivateFieldGet(this, _AgentSessionStream_assumeIdle, "f")) {
+            const session = await __classPrivateFieldGet(this, _AgentSessionStream_sessions, "f").retrieve(__classPrivateFieldGet(this, _AgentSessionStream_sessionID, "f"), options);
+            if (session.status !== 'idle') {
+                throw new OpenAIError('sessions.stream requires an idle session; use sessions.events.stream for active sessions');
+            }
         }
-        const subscription = await __classPrivateFieldGet(this, _AgentSessionStream_sessions, "f").events.stream(__classPrivateFieldGet(this, _AgentSessionStream_sessionID, "f"), options).withResponse();
+        const subscription = await __classPrivateFieldGet(this, _AgentSessionStream_sessions, "f").events.stream(__classPrivateFieldGet(this, _AgentSessionStream_sessionID, "f"), {}, options).withResponse();
         __classPrivateFieldSet(this, _AgentSessionStream_stream, subscription.data, "f");
         __classPrivateFieldSet(this, _AgentSessionStream_response, subscription.response, "f");
         __classPrivateFieldGet(this, _AgentSessionStream_instances, "m", _AgentSessionStream_checkAbort).call(this);
@@ -47630,11 +50533,8 @@ _AgentSessionStream_iterate = async function* _AgentSessionStream_iterate() {
             if (!state.accept(event)) {
                 continue;
             }
-            const terminal = state.terminal(event);
-            const pendingCall = state.call(event);
-            const handler = pendingCall && __classPrivateFieldGet(this, _AgentSessionStream_handlers, "f").get(pendingCall.name);
-            // Freeze dispatch identity and arguments before exposing the original event.
-            const call = pendingCall && handler ? structuredClone(pendingCall) : undefined;
+            const terminal = state.terminal(event, __classPrivateFieldGet(this, _AgentSessionStream_sessionID, "f"));
+            const dispatch = __classPrivateFieldGet(this, _AgentSessionStream_dispatcher, "f").prepare(state.call(event), __classPrivateFieldGet(this, _AgentSessionStream_sessionID, "f"));
             if (terminal) {
                 __classPrivateFieldGet(this, _AgentSessionStream_stream, "f").controller.abort();
             }
@@ -47643,12 +50543,7 @@ _AgentSessionStream_iterate = async function* _AgentSessionStream_iterate() {
                 return;
             }
             __classPrivateFieldGet(this, _AgentSessionStream_instances, "m", _AgentSessionStream_checkAbort).call(this);
-            if (!call || !handler) {
-                continue;
-            }
-            const result = await __classPrivateFieldGet(this, _AgentSessionStream_instances, "m", _AgentSessionStream_result).call(this, call, handler);
-            __classPrivateFieldGet(this, _AgentSessionStream_instances, "m", _AgentSessionStream_checkAbort).call(this);
-            await __classPrivateFieldGet(this, _AgentSessionStream_instances, "m", _AgentSessionStream_submit).call(this, result, options);
+            await dispatch?.();
         }
         __classPrivateFieldGet(this, _AgentSessionStream_instances, "m", _AgentSessionStream_checkAbort).call(this);
         throw new OpenAIError('Session event stream ended before the turn reached idle or failed');
@@ -47657,25 +50552,6 @@ _AgentSessionStream_iterate = async function* _AgentSessionStream_iterate() {
         externalSignal?.removeEventListener('abort', abort);
         this.controller.signal.removeEventListener('abort', abort);
         this.abort();
-    }
-}, _AgentSessionStream_result = async function _AgentSessionStream_result(call, handler) {
-    try {
-        const args = typeof call.arguments === 'string' ? JSON.parse(call.arguments) : call.arguments;
-        if (!isObj(args)) {
-            throw new OpenAIError('Function arguments must be a JSON object');
-        }
-        // SAFETY: Arguments were parsed as JSON and checked to be a non-null non-array object before invoking the handler.
-        return toolResult(call, await __classPrivateFieldGet(this, _AgentSessionStream_instances, "m", _AgentSessionStream_wait).call(this, () => handler(args)));
-    }
-    catch {
-        __classPrivateFieldGet(this, _AgentSessionStream_instances, "m", _AgentSessionStream_checkAbort).call(this);
-        return {
-            type: 'agent.session.input.tool_result',
-            turn_id: call.turn_id,
-            call_id: call.call_id,
-            success: false,
-            error: 'Tool handler failed.',
-        };
     }
 }, _AgentSessionStream_checkAbort = function _AgentSessionStream_checkAbort() {
     if (this.controller.signal.aborted) {
@@ -47689,714 +50565,124 @@ _AgentSessionStream_iterate = async function* _AgentSessionStream_iterate() {
         configurable: true,
     });
     return error;
-}, _AgentSessionStream_wait = async function _AgentSessionStream_wait(action) {
-    let onAbort;
-    // oxlint-disable-next-line promise/avoid-new -- Bridge the caller's AbortSignal while a handler or registration delay is pending.
-    const aborted = new Promise((_resolve, reject) => {
-        onAbort = () => reject(__classPrivateFieldGet(this, _AgentSessionStream_instances, "m", _AgentSessionStream_abortError).call(this));
-        this.controller.signal.addEventListener('abort', onAbort, { once: true });
-    });
-    try {
-        __classPrivateFieldGet(this, _AgentSessionStream_instances, "m", _AgentSessionStream_checkAbort).call(this);
-        // Capture synchronous throws before racing cancellation, so both promises
-        // always have rejection handlers even if the callback aborts and throws.
-        const invoke = async () => await action();
-        return await Promise.race([invoke(), aborted]);
-    }
-    finally {
-        if (onAbort) {
-            this.controller.signal.removeEventListener('abort', onAbort);
+};
+
+async function* dispatchCreationTools(source, dispatcher, signal) {
+    const state = new TurnState();
+    let sessionID;
+    for await (const event of { [Symbol.asyncIterator]: source }) {
+        if (event.type === 'agent.session.created') {
+            sessionID ?? (sessionID = event.session.id);
         }
-    }
-}, _AgentSessionStream_submit = async function _AgentSessionStream_submit(result, options, key = uuid4(), attempt = 0) {
-    __classPrivateFieldGet(this, _AgentSessionStream_instances, "m", _AgentSessionStream_checkAbort).call(this);
-    try {
-        await __classPrivateFieldGet(this, _AgentSessionStream_sessions, "f").events.create(__classPrivateFieldGet(this, _AgentSessionStream_sessionID, "f"), { events: [result], 'Idempotency-Key': key }, options);
-    }
-    catch (error) {
-        const delay = [100, 300, 600][attempt];
-        if (delay === undefined ||
-            !(error instanceof BadRequestError) ||
-            error.code !== 'invalid_request_error' ||
-            !error.error ||
-            !('message' in error.error) ||
-            error.error.message !== `Unknown pending tool call: ${result.call_id}`) {
+        const dispatch = state.accept(event) ? dispatcher.prepare(state.call(event), sessionID) : undefined;
+        yield event;
+        if (signal.aborted) {
+            return;
+        }
+        try {
+            await dispatch?.();
+        }
+        catch (error) {
+            if (signal.aborted && error instanceof APIUserAbortError) {
+                return;
+            }
             throw error;
         }
-        let timer;
-        try {
-            await __classPrivateFieldGet(this, _AgentSessionStream_instances, "m", _AgentSessionStream_wait).call(this, () => 
-            // oxlint-disable-next-line promise/avoid-new -- Own the registration timer so cancellation clears it promptly.
-            new Promise((resolve) => {
-                timer = setTimeout(resolve, delay);
-            }));
-        }
-        finally {
-            if (timer !== undefined) {
-                clearTimeout(timer);
-            }
-        }
-        await __classPrivateFieldGet(this, _AgentSessionStream_instances, "m", _AgentSessionStream_submit).call(this, result, options, key, attempt + 1);
     }
-};
-
-// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$r = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$r(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$r.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$r.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
 }
-class Artifacts extends APIResource {
-    /**
-     * Retrieves immutable metadata for one durable session artifact. See
-     * [session artifacts](https://developers.openai.com/api/docs/guides/agents-api/environments/files#openai-hosted-artifacts).
-     *
-     * @example
-     * ```ts
-     * const sessionArtifact =
-     *   await client.beta.agents.sessions.artifacts.retrieve(
-     *     'artifact_id',
-     *     { session_id: 'session_id' },
-     *   );
-     * ```
-     */
-    retrieve(artifactID, params, options) {
-        const { session_id } = params;
-        return this._client.get(path `/agents/sessions/${session_id}/artifacts/${artifactID}`, {
-            ...options,
-            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
-            __security: { bearerAuth: true },
-        });
+/** Add beta result collection without replacing custom stream instances.
+ * @internal
+ */
+function withAgentTurnResult(stream, format, tools) {
+    let collection;
+    stream.__betaTransformIterator((source) => {
+        // A tool result has its own POST endpoint, independent of creation overrides.
+        const { path: _path, method: _method, stream: _stream, ...options } = tools?.options ?? {};
+        const dispatcher = tools && new AgentToolDispatcher(tools.sessions, tools.handlers, stream.controller, options);
+        collection = new ResultCollection(dispatcher ? () => dispatchCreationTools(source, dispatcher, stream.controller.signal) : source, dispatcher ? (name) => dispatcher.canHandle(name) : undefined, undefined, stream.controller.signal);
+        return () => collection.iterate();
+    });
+    let parsed;
+    const result = Object.assign(stream, {
+        finalResult: () => (parsed ?? (parsed = parseAgentResultPromise(collection.finalResult(), format))),
+        withResultCollection: () => {
+            collection.enable();
+            return result;
+        },
+    });
+    return result;
+}
+/** Remove local callbacks without changing ordinary creation requests. @internal */
+function captureCreationTools(body, options) {
+    const descriptor = Object.getOwnPropertyDescriptor(body, 'toolHandlers');
+    if (!descriptor) {
+        return { body, options };
     }
-    list(sessionID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$r(query, ['after', 'environment_id', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
-            query = {};
-        }
-        query = query;
-        return this._client.getAPIList(path `/agents/sessions/${sessionID}/artifacts`, (CursorPage), {
-            query,
-            ...options,
-            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
-            __security: { bearerAuth: true },
-        });
+    const handlers = body.toolHandlers;
+    if (handlers === undefined && 'value' in descriptor) {
+        return { body, options };
     }
-    /**
-     * Deletes an immutable session artifact without deleting its live environment file
-     * or original Files API object. See
-     * [session artifacts](https://developers.openai.com/api/docs/guides/agents-api/environments/files#openai-hosted-artifacts).
-     *
-     * @example
-     * ```ts
-     * const sessionArtifactDeleted =
-     *   await client.beta.agents.sessions.artifacts.delete(
-     *     'artifact_id',
-     *     { session_id: 'session_id' },
-     *   );
-     * ```
-     */
-    delete(artifactID, params, options) {
-        const { session_id } = params;
-        return this._client.delete(path `/agents/sessions/${session_id}/artifacts/${artifactID}`, {
-            ...options,
-            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
-            __security: { bearerAuth: true },
-        });
+    const descriptors = Object.getOwnPropertyDescriptors(body);
+    delete descriptors.toolHandlers;
+    const capturedOptions = { ...options };
+    if ('toJSON' in body || capturedOptions.body !== undefined) {
+        throw new OpenAIError('Creation tool handlers cannot customize request body serialization');
     }
-    /**
-     * Downloads immutable session artifact bytes after the execution environment
-     * expires. See
-     * [session artifacts](https://developers.openai.com/api/docs/guides/agents-api/environments/files#openai-hosted-artifacts).
-     *
-     * @example
-     * ```ts
-     * const response =
-     *   await client.beta.agents.sessions.artifacts.content(
-     *     'artifact_id',
-     *     { session_id: 'session_id' },
-     *   );
-     *
-     * const content = await response.blob();
-     * console.log(content);
-     * ```
-     */
-    content(artifactID, params, options) {
-        const { session_id } = params;
-        return this._client.get(path `/agents/sessions/${session_id}/artifacts/${artifactID}/content`, {
-            ...options,
-            headers: buildHeaders([
-                { 'OpenAI-Beta': 'agents=v1', Accept: 'application/octet-stream' },
-                options?.headers,
-            ]),
-            __security: { bearerAuth: true },
-            __binaryResponse: true,
-        });
+    if (handlers === undefined) {
+        // SAFETY: Preserve request fields while removing the accessor so serialization cannot evaluate it again.
+        return {
+            body: Object.create(Object.getPrototypeOf(body), descriptors),
+            options: capturedOptions,
+        };
     }
+    const { stream } = body;
+    if (stream !== true) {
+        throw new OpenAIError('toolHandlers requires stream: true');
+    }
+    capturedOptions.headers = buildHeaders([capturedOptions.headers]);
+    descriptors.stream = { value: stream, enumerable: true, configurable: true, writable: true };
+    // SAFETY: Preserve request fields, omitting callbacks and fixing the validated streaming mode.
+    const request = Object.create(Object.getPrototypeOf(body), descriptors);
+    return {
+        body: request,
+        options: capturedOptions,
+        handlers: handlers && Object.fromEntries(Object.entries(handlers)),
+    };
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-class Events extends APIResource {
-    /**
-     * Submits message, cancellation, or tool-result events to a managed agent session.
-     * Cancellation can recover a still-open turn whose backend execution has ended by
-     * marking it cancelled and abandoning unpublished outputs. Saved results,
-     * published files, and existing terminal outcomes are preserved. HTTP 202 confirms
-     * acceptance, not durable completion. See
-     * [session events](https://developers.openai.com/api/docs/guides/agents-api/sessions/events).
-     *
-     * @example
-     * ```ts
-     * await client.beta.agents.sessions.events.create(
-     *   'session_id',
-     *   {
-     *     events: [
-     *       {
-     *         input: [
-     *           {
-     *             content: [{ text: 'text', type: 'input_text' }],
-     *             role: 'user',
-     *           },
-     *         ],
-     *         type: 'agent.session.input.message',
-     *       },
-     *     ],
-     *   },
-     * );
-     * ```
-     */
-    create(sessionID, params, options) {
-        const { 'Idempotency-Key': idempotencyKey, ...body } = params;
-        return this._client.post(path `/agents/sessions/${sessionID}/events`, {
-            body,
-            ...options,
-            headers: buildHeaders([
-                {
-                    'OpenAI-Beta': 'agents=v1',
-                    Accept: '*/*',
-                    ...(idempotencyKey != null ? { 'Idempotency-Key': idempotencyKey } : undefined),
-                },
-                options?.headers,
-            ]),
-            __security: { bearerAuth: true },
-        });
-    }
-    /**
-     * Streams live events for an agent session. See
-     * [session events](https://developers.openai.com/api/docs/guides/agents-api/sessions/events).
-     *
-     * @example
-     * ```ts
-     * const agentSessionEvent =
-     *   await client.beta.agents.sessions.events.stream(
-     *     'session_id',
-     *   );
-     * ```
-     */
-    stream(sessionID, options) {
-        return this._client.get(path `/agents/sessions/${sessionID}/events`, {
-            ...options,
-            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1', Accept: 'text/event-stream' }, options?.headers]),
-            stream: true,
-            __security: { bearerAuth: true },
-        });
-    }
+function withBodyFinalization$a(options, finalization) {
+    return { ...options, __metadata: { ...options.__metadata, ...finalization } };
 }
-
-// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$q = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$q(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$q.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$q.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
-let Items$3 = class Items extends APIResource {
-    list(sessionID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$q(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
-            query = {};
-        }
-        query = query;
-        return this._client.getAPIList(path `/agents/sessions/${sessionID}/items`, (CursorPage), {
-            query,
-            ...options,
-            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
-            __security: { bearerAuth: true },
-        });
-    }
-};
-
-// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$p = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$p(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$p.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$p.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
-let Turns$1 = class Turns extends APIResource {
-    /**
-     * Retrieves a turn's current status, timestamps, usage, and error. Returns 404 if
-     * the turn does not belong to the session. See
-     * [session turns](https://developers.openai.com/api/docs/guides/agents-api/sessions/manage#inspect-session-turns).
-     *
-     * @example
-     * ```ts
-     * const turn =
-     *   await client.beta.agents.sessions.turns.retrieve(
-     *     'turn_id',
-     *     { session_id: 'session_id' },
-     *   );
-     * ```
-     */
-    retrieve(turnID, params, options) {
-        const { session_id } = params;
-        return this._client.get(path `/agents/sessions/${session_id}/turns/${turnID}`, {
-            ...options,
-            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
-            __security: { bearerAuth: true },
-        });
-    }
-    list(sessionID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$p(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
-            query = {};
-        }
-        query = query;
-        return this._client.getAPIList(path `/agents/sessions/${sessionID}/turns`, (CursorPage), {
-            query,
-            ...options,
-            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
-            __security: { bearerAuth: true },
-        });
-    }
-};
-
-// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-let Items$2 = class Items extends APIResource {
-    /**
-     * Lists this subagent's own items across all of its turns. See
-     * [subagent workflows](https://developers.openai.com/api/docs/guides/agents-api/multi-agent).
-     *
-     * @example
-     * ```ts
-     * // Automatically fetches more pages as needed.
-     * for await (const agentSessionItem of client.beta.agents.sessions.subagents.items.list(
-     *   'subagent_id',
-     *   { session_id: 'session_id' },
-     * )) {
-     *   // ...
-     * }
-     * ```
-     */
-    list(subagentID, params, options) {
-        const { session_id, ...query } = params;
-        return this._client.getAPIList(path `/agents/sessions/${session_id}/subagents/${subagentID}/items`, (CursorPage), {
-            query,
-            ...options,
-            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
-            __security: { bearerAuth: true },
-        });
-    }
-};
-
-// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-let Items$1 = class Items extends APIResource {
-    /**
-     * Lists items belonging to one turn of this subagent. See
-     * [subagent workflows](https://developers.openai.com/api/docs/guides/agents-api/multi-agent).
-     *
-     * @example
-     * ```ts
-     * // Automatically fetches more pages as needed.
-     * for await (const agentSessionItem of client.beta.agents.sessions.subagents.turns.items.list(
-     *   'turn_id',
-     *   { session_id: 'session_id', subagent_id: 'subagent_id' },
-     * )) {
-     *   // ...
-     * }
-     * ```
-     */
-    list(turnID, params, options) {
-        const { session_id, subagent_id, ...query } = params;
-        return this._client.getAPIList(path `/agents/sessions/${session_id}/subagents/${subagent_id}/turns/${turnID}/items`, (CursorPage), {
-            query,
-            ...options,
-            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
-            __security: { bearerAuth: true },
-        });
-    }
-};
-
-// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-class Turns extends APIResource {
-    constructor() {
-        super(...arguments);
-        this.items = new Items$1(this._client);
-    }
-    /**
-     * Retrieves a turn belonging to this subagent. See
-     * [subagent workflows](https://developers.openai.com/api/docs/guides/agents-api/multi-agent).
-     *
-     * @example
-     * ```ts
-     * const turn =
-     *   await client.beta.agents.sessions.subagents.turns.retrieve(
-     *     'turn_id',
-     *     {
-     *       session_id: 'session_id',
-     *       subagent_id: 'subagent_id',
-     *     },
-     *   );
-     * ```
-     */
-    retrieve(turnID, params, options) {
-        const { session_id, subagent_id } = params;
-        return this._client.get(path `/agents/sessions/${session_id}/subagents/${subagent_id}/turns/${turnID}`, {
-            ...options,
-            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
-            __security: { bearerAuth: true },
-        });
-    }
-    /**
-     * Lists all turns of this subagent, including turns after a resume. See
-     * [subagent workflows](https://developers.openai.com/api/docs/guides/agents-api/multi-agent).
-     *
-     * @example
-     * ```ts
-     * // Automatically fetches more pages as needed.
-     * for await (const turn of client.beta.agents.sessions.subagents.turns.list(
-     *   'subagent_id',
-     *   { session_id: 'session_id' },
-     * )) {
-     *   // ...
-     * }
-     * ```
-     */
-    list(subagentID, params, options) {
-        const { session_id, ...query } = params;
-        return this._client.getAPIList(path `/agents/sessions/${session_id}/subagents/${subagentID}/turns`, (CursorPage), {
-            query,
-            ...options,
-            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
-            __security: { bearerAuth: true },
-        });
-    }
-}
-Turns.Items = Items$1;
-
-// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$o = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$o(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$o.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$o.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
-class Subagents extends APIResource {
-    constructor() {
-        super(...arguments);
-        this.items = new Items$2(this._client);
-        this.turns = new Turns(this._client);
-    }
-    /**
-     * Retrieves a subagent belonging to this session. See
-     * [subagent workflows](https://developers.openai.com/api/docs/guides/agents-api/multi-agent).
-     *
-     * @example
-     * ```ts
-     * const subagent =
-     *   await client.beta.agents.sessions.subagents.retrieve(
-     *     'subagent_id',
-     *     { session_id: 'session_id' },
-     *   );
-     * ```
-     */
-    retrieve(subagentID, params, options) {
-        const { session_id } = params;
-        return this._client.get(path `/agents/sessions/${session_id}/subagents/${subagentID}`, {
-            ...options,
-            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
-            __security: { bearerAuth: true },
-        });
-    }
-    list(sessionID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$o(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
-            query = {};
-        }
-        query = query;
-        return this._client.getAPIList(path `/agents/sessions/${sessionID}/subagents`, (CursorPage), {
-            query,
-            ...options,
-            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
-            __security: { bearerAuth: true },
-        });
-    }
-}
-Subagents.Items = Items$2;
-Subagents.Turns = Turns;
-
-// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$n = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$n(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$n.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$n.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
-let Sessions$2 = class Sessions extends APIResource {
+let Sessions$3 = class Sessions extends APIResource {
     constructor() {
         super(...arguments);
         this.subagents = new Subagents(this._client);
         this.artifacts = new Artifacts(this._client);
-        this.items = new Items$3(this._client);
+        this.items = new Items$4(this._client);
         this.events = new Events(this._client);
-        this.turns = new Turns$1(this._client);
-    }
-    /** Stream one turn on an idle session with a single input writer. See AgentSessionStream for lifecycle and tool handling. */
-    stream(sessionID, params, options) {
-        return new AgentSessionStream(this, sessionID, params, options);
+        this.traces = new Traces(this._client);
+        this.turns = new Turns(this._client);
+        this.outcomeEvaluations = new OutcomeEvaluations(this._client);
     }
     create(body, options) {
-        return this._client.post('/agents/sessions', {
+        const creation = captureCreationTools(body, options);
+        const output = captureAgentOutput(creation.body, creation.options);
+        const request = (body, options) => this._client.post('/agents/sessions', Promise.resolve(options).then((options) => withBodyFinalization$a({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             stream: body.stream ?? false,
+            __streamMode: 'events',
             __security: { bearerAuth: true },
-        });
+        }, { streamFromBody: true })));
+        return request(output.body, output.options)._thenUnwrap((data, { options }) => 
+        // SAFETY: defaultParseResponse uses this same resolved flag to return the configured stream instance.
+        options.stream
+            ? withAgentTurnResult(data, output.format, creation.handlers
+                ? { sessions: this, handlers: creation.handlers, options: output.options }
+                : undefined)
+            : data);
     }
     /**
      * Retrieves the current state of a managed agent session. See
@@ -48409,15 +50695,16 @@ let Sessions$2 = class Sessions extends APIResource {
      * ```
      */
     retrieve(sessionID, options) {
-        return this._client.get(path `/agents/sessions/${sessionID}`, {
+        return this._client.get(path `/agents/sessions/${sessionID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
-     * Updates session metadata, model, reasoning effort, or service tier. Model
-     * settings apply to subsequent turns. Omitted fields are unchanged. See
+     * Updates session tools, vaults, metadata, model, reasoning effort, service tier,
+     * or the default prompt cache lifetime. Model settings apply to subsequent turns.
+     * Omitted fields are unchanged. See
      * [managing sessions](https://developers.openai.com/api/docs/guides/agents-api/sessions/manage).
      *
      * @example
@@ -48427,32 +50714,33 @@ let Sessions$2 = class Sessions extends APIResource {
      * ```
      */
     update(sessionID, body = {}, options) {
-        return this._client.post(path `/agents/sessions/${sessionID}`, {
+        return this._client.post(path `/agents/sessions/${sessionID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$n(query, ['after', 'agent_id', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'agent_id', 'fleet_id', 'limit', 'metadata', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/agents/sessions', (CursorPage), {
+        return this._client.getAPIList('/agents/sessions', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Removes a managed agent session from the public API and returns a deletion
      * confirmation. If backend execution has ended, deletion can cancel a still-open
-     * public turn and abandon unpublished outputs. Running execution must be cancelled
-     * first. Physical cleanup may continue asynchronously. See
+     * public turn and abandon unpublished outputs. Deletion may stop an active turn.
+     * If an active turn prevents deletion, cancel it or wait for it to finish, then
+     * retry. Physical cleanup may continue asynchronously. See
      * [managing sessions](https://developers.openai.com/api/docs/guides/agents-api/sessions/manage).
      *
      * @example
@@ -48462,72 +50750,26 @@ let Sessions$2 = class Sessions extends APIResource {
      * ```
      */
     delete(sessionID, options) {
-        return this._client.delete(path `/agents/sessions/${sessionID}`, {
+        return this._client.delete(path `/agents/sessions/${sessionID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
+    }
+    /** Stream one turn on an idle session with a single input writer. See AgentSessionStream for lifecycle and tool handling. */
+    stream(sessionID, params, options) {
+        return new AgentSessionStream(this, sessionID, params, options);
     }
 };
-Sessions$2.Subagents = Subagents;
-Sessions$2.Artifacts = Artifacts;
-Sessions$2.Items = Items$3;
-Sessions$2.Events = Events;
-Sessions$2.Turns = Turns$1;
+Sessions$3.Subagents = Subagents;
+Sessions$3.Artifacts = Artifacts;
+Sessions$3.Items = Items$4;
+Sessions$3.Events = Events;
+Sessions$3.Traces = Traces;
+Sessions$3.Turns = Turns;
+Sessions$3.OutcomeEvaluations = OutcomeEvaluations;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$m = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$m(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$m.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$m.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 class Credentials extends APIResource {
     /**
      * Creates a vault credential. Secret values are write-only and are never returned.
@@ -48551,12 +50793,12 @@ class Credentials extends APIResource {
      * ```
      */
     create(vaultID, body, options) {
-        return this._client.post(path `/vaults/${vaultID}/credentials`, {
+        return this._client.post(path `/vaults/${vaultID}/credentials`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Retrieves vault credential metadata without returning secret values. See
@@ -48573,15 +50815,14 @@ class Credentials extends APIResource {
      */
     retrieve(credentialID, params, options) {
         const { vault_id } = params;
-        return this._client.get(path `/vaults/${vault_id}/credentials/${credentialID}`, {
+        return this._client.get(path `/vaults/${vault_id}/credentials/${credentialID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
-     * Rotates a vault credential's write-only secret and returns only credential
-     * metadata. See
+     * Updates credential metadata or rotates its write-only secret. See
      * [vaults](https://developers.openai.com/api/docs/guides/agents-api/tools/vaults).
      *
      * @example
@@ -48591,33 +50832,33 @@ class Credentials extends APIResource {
      *     'credential_id',
      *     {
      *       vault_id: 'vault_id',
-     *       auth: { type: 'mcp_oauth' },
+     *       metadata: { environment: 'staging' },
      *     },
      *   );
      * ```
      */
     update(credentialID, params, options) {
         const { vault_id, ...body } = params;
-        return this._client.post(path `/vaults/${vault_id}/credentials/${credentialID}`, {
+        return this._client.post(path `/vaults/${vault_id}/credentials/${credentialID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     list(vaultID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$m(query, ['after', 'limit', 'order', 'status'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'metadata', 'order', 'status'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList(path `/vaults/${vaultID}/credentials`, (CursorPage), {
+        return this._client.getAPIList(path `/vaults/${vaultID}/credentials`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Deletes a vault credential. See
@@ -48634,67 +50875,15 @@ class Credentials extends APIResource {
      */
     delete(credentialID, params, options) {
         const { vault_id } = params;
-        return this._client.delete(path `/vaults/${vault_id}/credentials/${credentialID}`, {
+        return this._client.delete(path `/vaults/${vault_id}/credentials/${credentialID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$l = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$l(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$l.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$l.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 class Vaults extends APIResource {
     constructor() {
         super(...arguments);
@@ -48710,12 +50899,12 @@ class Vaults extends APIResource {
      * ```
      */
     create(body = {}, options) {
-        return this._client.post('/vaults', {
+        return this._client.post('/vaults', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Retrieves a vault by its ID. See
@@ -48729,25 +50918,46 @@ class Vaults extends APIResource {
      * ```
      */
     retrieve(vaultID, options) {
-        return this._client.get(path `/vaults/${vaultID}`, {
+        return this._client.get(path `/vaults/${vaultID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
+    }
+    /**
+     * Updates the name or metadata of an active vault. Omitted fields remain
+     * unchanged. See
+     * [vaults](https://developers.openai.com/api/docs/guides/agents-api/tools/vaults).
+     *
+     * @example
+     * ```ts
+     * const vault = await client.beta.agents.vaults.update(
+     *   'vault_id',
+     *   { name: 'Research vault' },
+     * );
+     * ```
+     */
+    update(vaultID, body, options) {
+        return this._client.post(path `/vaults/${vaultID}`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$l(query, ['after', 'limit', 'order', 'status'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'metadata', 'order', 'status'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/vaults', (CursorPage), {
+        return this._client.getAPIList('/vaults', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Deletes a vault and all its credentials. See
@@ -48761,74 +50971,25 @@ class Vaults extends APIResource {
      * ```
      */
     delete(vaultID, options) {
-        return this._client.delete(path `/vaults/${vaultID}`, {
+        return this._client.delete(path `/vaults/${vaultID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
 }
 Vaults.Credentials = Credentials;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$k = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$k(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$k.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$k.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 class Agents extends APIResource {
     constructor() {
         super(...arguments);
+        this.automations = new Automations(this._client);
         this.environments = new Environments(this._client);
         this.vaults = new Vaults(this._client);
-        this.sessions = new Sessions$2(this._client);
+        this.sessions = new Sessions$3(this._client);
+        this.historyStores = new HistoryStores(this._client);
+        this.memoryStores = new MemoryStores(this._client);
     }
     /**
      * Creates a reusable agent without storing credentials. See
@@ -48842,12 +51003,12 @@ class Agents extends APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/agents', {
+        return this._client.post('/agents', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Retrieves a reusable agent by ID. See
@@ -48859,11 +51020,11 @@ class Agents extends APIResource {
      * ```
      */
     retrieve(agentID, options) {
-        return this._client.get(path `/agents/${agentID}`, {
+        return this._client.get(path `/agents/${agentID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Updates a reusable agent. See
@@ -48875,26 +51036,26 @@ class Agents extends APIResource {
      * ```
      */
     update(agentID, body = {}, options) {
-        return this._client.post(path `/agents/${agentID}`, {
+        return this._client.post(path `/agents/${agentID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$k(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/agents', (CursorPage), {
+        return this._client.getAPIList('/agents', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Deletes a reusable agent. See
@@ -48908,19 +51069,22 @@ class Agents extends APIResource {
      * ```
      */
     delete(agentID, options) {
-        return this._client.delete(path `/agents/${agentID}`, {
+        return this._client.delete(path `/agents/${agentID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'agents=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
 }
+Agents.Automations = Automations;
 Agents.Environments = Environments;
 Agents.Vaults = Vaults;
-Agents.Sessions = Sessions$2;
+Agents.Sessions = Sessions$3;
+Agents.HistoryStores = HistoryStores;
+Agents.MemoryStores = MemoryStores;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-let Sessions$1 = class Sessions extends APIResource {
+let Sessions$2 = class Sessions extends APIResource {
     /**
      * Create a ChatKit session.
      *
@@ -48934,12 +51098,12 @@ let Sessions$1 = class Sessions extends APIResource {
      * ```
      */
     create(body, options) {
-        return this._client.post('/chatkit/sessions', {
+        return this._client.post('/chatkit/sessions', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'chatkit_beta=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Cancel an active ChatKit session and return its most recent metadata.
@@ -48953,67 +51117,15 @@ let Sessions$1 = class Sessions extends APIResource {
      * ```
      */
     cancel(sessionID, options) {
-        return this._client.post(path `/chatkit/sessions/${sessionID}/cancel`, {
+        return this._client.post(path `/chatkit/sessions/${sessionID}/cancel`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'chatkit_beta=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
 };
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$j = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$j(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$j.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$j.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 let Threads$1 = class Threads extends APIResource {
     /**
      * Retrieve a ChatKit thread by its identifier.
@@ -49025,25 +51137,25 @@ let Threads$1 = class Threads extends APIResource {
      * ```
      */
     retrieve(threadID, options) {
-        return this._client.get(path `/chatkit/threads/${threadID}`, {
+        return this._client.get(path `/chatkit/threads/${threadID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'chatkit_beta=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$j(query, ['after', 'before', 'limit', 'order', 'user'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order', 'user'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/chatkit/threads', (ConversationCursorPage), {
+        return this._client.getAPIList('/chatkit/threads', (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'chatkit_beta=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Delete a ChatKit thread along with its items and stored attachments.
@@ -49056,25 +51168,25 @@ let Threads$1 = class Threads extends APIResource {
      * ```
      */
     delete(threadID, options) {
-        return this._client.delete(path `/chatkit/threads/${threadID}`, {
+        return this._client.delete(path `/chatkit/threads/${threadID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'chatkit_beta=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     listItems(threadID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$j(query, ['after', 'before', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList(path `/chatkit/threads/${threadID}/items`, (ConversationCursorPage), {
+        return this._client.getAPIList(path `/chatkit/threads/${threadID}/items`, (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'chatkit_beta=v1' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
 };
 
@@ -49082,31 +51194,27 @@ let Threads$1 = class Threads extends APIResource {
 class ChatKit extends APIResource {
     constructor() {
         super(...arguments);
-        this.sessions = new Sessions$1(this._client);
+        this.sessions = new Sessions$2(this._client);
         this.threads = new Threads$1(this._client);
     }
 }
-ChatKit.Sessions = Sessions$1;
+ChatKit.Sessions = Sessions$2;
 ChatKit.Threads = Threads$1;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+/**
+ * Create and manage model responses.
+ */
 let InputItems$1 = class InputItems extends APIResource {
-    /**
-     * Returns a list of input items for a given response.
-     *
-     * @example
-     * ```ts
-     * // Automatically fetches more pages as needed.
-     * for await (const betaResponseItem of client.beta.responses.inputItems.list(
-     *   'response_id',
-     * )) {
-     *   // ...
-     * }
-     * ```
-     */
     list(responseID, params = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(params, ['after', 'betas', 'include', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            params = {};
+        }
+        params = params;
         const { betas, ...query } = params ?? {};
-        return this._client.getAPIList(path `/responses/${responseID}/input_items?beta=true`, (CursorPage), {
+        return this._client.getAPIList(path `/responses/${responseID}/input_items?beta=true`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: buildHeaders([
@@ -49114,11 +51222,14 @@ let InputItems$1 = class InputItems extends APIResource {
                 options?.headers,
             ]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
 };
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+/**
+ * Create and manage model responses.
+ */
 let InputTokens$1 = class InputTokens extends APIResource {
     /**
      * Returns input token counts of the request.
@@ -49134,7 +51245,7 @@ let InputTokens$1 = class InputTokens extends APIResource {
      */
     count(params = {}, options) {
         const { betas, ...body } = params ?? {};
-        return this._client.post('/responses/input_tokens?beta=true', {
+        return this._client.post('/responses/input_tokens?beta=true', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([
@@ -49142,11 +51253,17 @@ let InputTokens$1 = class InputTokens extends APIResource {
                 options?.headers,
             ]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
 };
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+function withBodyFinalization$9(options, finalization) {
+    return { ...options, __metadata: { ...options.__metadata, ...finalization } };
+}
+/**
+ * Create and manage model responses.
+ */
 let Responses$1 = class Responses extends APIResource {
     constructor() {
         super(...arguments);
@@ -49155,7 +51272,7 @@ let Responses$1 = class Responses extends APIResource {
     }
     create(params, options) {
         const { betas, ...body } = params;
-        return this._client.post('/responses?beta=true', {
+        return this._client.post('/responses?beta=true', Promise.resolve(options).then((options) => withBodyFinalization$9({
             body,
             ...options,
             headers: buildHeaders([
@@ -49164,11 +51281,17 @@ let Responses$1 = class Responses extends APIResource {
             ]),
             stream: params.stream ?? false,
             __security: { bearerAuth: true },
-        });
+        }, { streamFromBody: true })));
     }
     retrieve(responseID, params = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(params, ['betas', 'include', 'include_obfuscation', 'starting_after', 'stream'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            params = {};
+        }
+        params = params;
         const { betas, ...query } = params ?? {};
-        return this._client.get(path `/responses/${responseID}?beta=true`, {
+        return this._client.get(path `/responses/${responseID}?beta=true`, Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: buildHeaders([
@@ -49177,7 +51300,7 @@ let Responses$1 = class Responses extends APIResource {
             ]),
             stream: params?.stream ?? false,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Deletes a model response with the given ID.
@@ -49191,14 +51314,17 @@ let Responses$1 = class Responses extends APIResource {
      */
     delete(responseID, params = {}, options) {
         const { betas } = params ?? {};
-        return this._client.delete(path `/responses/${responseID}?beta=true`, {
+        return this._client.delete(path `/responses/${responseID}?beta=true`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([
-                { Accept: '*/*', ...(betas?.toString() != null ? { 'openai-beta': betas?.toString() } : undefined) },
+                {
+                    Accept: '*/*',
+                    ...(betas?.toString() != null ? { 'openai-beta': betas?.toString() } : undefined),
+                },
                 options?.headers,
             ]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Cancels a model response with the given ID. Only responses created with the
@@ -49214,14 +51340,14 @@ let Responses$1 = class Responses extends APIResource {
      */
     cancel(responseID, params = {}, options) {
         const { betas } = params ?? {};
-        return this._client.post(path `/responses/${responseID}/cancel?beta=true`, {
+        return this._client.post(path `/responses/${responseID}/cancel?beta=true`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([
                 { ...(betas?.toString() != null ? { 'openai-beta': betas?.toString() } : undefined) },
                 options?.headers,
             ]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Compact a conversation. Returns a compacted response object.
@@ -49235,13 +51361,13 @@ let Responses$1 = class Responses extends APIResource {
      * ```ts
      * const betaCompactedResponse =
      *   await client.beta.responses.compact({
-     *     model: 'gpt-6-astra',
+     *     model: 'gpt-6.2-sol',
      *   });
      * ```
      */
     compact(params, options) {
         const { betas, ...body } = params;
-        return this._client.post('/responses/compact?beta=true', {
+        return this._client.post('/responses/compact?beta=true', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([
@@ -49249,65 +51375,13 @@ let Responses$1 = class Responses extends APIResource {
                 options?.headers,
             ]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
 };
 Responses$1.InputItems = InputItems$1;
 Responses$1.InputTokens = InputTokens$1;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$i = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$i(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$i.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$i.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 /**
  * Build Assistants that can call models and use tools.
  *
@@ -49315,71 +51389,83 @@ function normalizeRequestOptionsForQuery$i(value, queryKeys, options) {
  */
 class Messages extends APIResource {
     /**
-     * Create a message.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Create a message.
      *
      * @deprecated The Assistants API is deprecated in favor of the Responses API
      */
     create(threadID, body, options) {
-        return this._client.post(path `/threads/${threadID}/messages`, {
+        return this._client.post(path `/threads/${threadID}/messages`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
-     * Retrieve a message.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Retrieve a message.
      *
      * @deprecated The Assistants API is deprecated in favor of the Responses API
      */
     retrieve(messageID, params, options) {
         const { thread_id } = params;
-        return this._client.get(path `/threads/${thread_id}/messages/${messageID}`, {
+        return this._client.get(path `/threads/${thread_id}/messages/${messageID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
-     * Modifies a message.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Modifies a message.
      *
      * @deprecated The Assistants API is deprecated in favor of the Responses API
      */
     update(messageID, params, options) {
         const { thread_id, ...body } = params;
-        return this._client.post(path `/threads/${thread_id}/messages/${messageID}`, {
+        return this._client.post(path `/threads/${thread_id}/messages/${messageID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     list(threadID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$i(query, ['after', 'before', 'limit', 'order', 'run_id'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order', 'run_id'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList(path `/threads/${threadID}/messages`, (CursorPage), {
+        return this._client.getAPIList(path `/threads/${threadID}/messages`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
-     * Deletes a message.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Deletes a message.
      *
      * @deprecated The Assistants API is deprecated in favor of the Responses API
      */
     delete(messageID, params, options) {
         const { thread_id } = params;
-        return this._client.delete(path `/threads/${thread_id}/messages/${messageID}`, {
+        return this._client.delete(path `/threads/${thread_id}/messages/${messageID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
 }
 
@@ -49391,33 +51477,179 @@ class Messages extends APIResource {
  */
 class Steps extends APIResource {
     /**
-     * Retrieves a run step.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Retrieves a run step.
      *
      * @deprecated The Assistants API is deprecated in favor of the Responses API
      */
     retrieve(stepID, params, options) {
         const { thread_id, run_id, ...query } = params;
-        return this._client.get(path `/threads/${thread_id}/runs/${run_id}/steps/${stepID}`, {
+        return this._client.get(path `/threads/${thread_id}/runs/${run_id}/steps/${stepID}`, Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
-     * Returns a list of run steps belonging to a run.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Returns a list of run steps belonging to a run.
      *
      * @deprecated The Assistants API is deprecated in favor of the Responses API
      */
     list(runID, params, options) {
         const { thread_id, ...query } = params;
-        return this._client.getAPIList(path `/threads/${thread_id}/runs/${runID}/steps`, (CursorPage), {
+        return this._client.getAPIList(path `/threads/${thread_id}/runs/${runID}/steps`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
+}
+
+/** @internal */
+function sleepUntilAborted(milliseconds, signal) {
+    // oxlint-disable-next-line promise/avoid-new -- Timer and abort callbacks need a portable Promise bridge.
+    return new Promise((resolve, reject) => {
+        let timer;
+        let registered;
+        let settled = false;
+        const removeAbortListener = (listener) => {
+            try {
+                signal.removeEventListener('abort', listener);
+            }
+            catch {
+                // Caller-controlled cleanup must never prevent the polling promise from settling.
+            }
+        };
+        const cleanup = () => {
+            if (timer !== undefined) {
+                clearTimeout(timer);
+                timer = undefined;
+            }
+            if (registered) {
+                const listener = registered;
+                registered = undefined;
+                removeAbortListener(listener);
+            }
+        };
+        const abort = () => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            cleanup();
+            try {
+                const error = new APIUserAbortError();
+                Object.defineProperty(error, 'cause', {
+                    value: signal.reason,
+                    writable: true,
+                    configurable: true,
+                });
+                reject(error);
+            }
+            catch (error) {
+                reject(error);
+            }
+        };
+        if (signal.aborted) {
+            abort();
+            return;
+        }
+        timer = setTimeout(() => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            cleanup();
+            resolve();
+        }, milliseconds);
+        registered = abort;
+        try {
+            signal.addEventListener('abort', abort, { once: true });
+            if (settled) {
+                removeAbortListener(abort);
+            }
+            else if (signal.aborted) {
+                abort();
+            }
+        }
+        catch (error) {
+            if (settled) {
+                removeAbortListener(abort);
+            }
+            else {
+                settled = true;
+                cleanup();
+                reject(error);
+            }
+        }
+    });
+}
+/**
+ * Repeatedly retrieves a lifecycle resource using the existing polling-helper
+ * headers. Intermediate states wait for the explicit interval (including zero),
+ * a server interval in the timer range (0 through 2,147,483,647 ms), or the
+ * five-second default. Terminal states return the same parsed object.
+ * The caller's signal interrupts intermediate waits, unknown states retry
+ * immediately, and retrieval errors propagate unchanged.
+ *
+ * @internal
+ */
+async function pollWithResponse(retrieve, intermediateStatuses, terminalStatuses, options) {
+    const headers = buildHeaders([
+        options?.headers,
+        {
+            'X-Stainless-Poll-Helper': 'true',
+            'X-Stainless-Custom-Poll-Interval': options?.pollIntervalMs?.toString() ?? undefined,
+        },
+    ]);
+    while (true) {
+        // oxlint-disable-next-line no-await-in-loop -- Each poll depends on the previous response.
+        const { data, response } = await retrieve(headers).withResponse();
+        const { status } = data;
+        if (intermediateStatuses.includes(status)) {
+            let sleepInterval = 5000;
+            const pollIntervalMs = options?.pollIntervalMs;
+            if (pollIntervalMs || pollIntervalMs === 0) {
+                sleepInterval = pollIntervalMs;
+            }
+            else {
+                const headerInterval = response.headers.get('openai-poll-after-ms');
+                if (headerInterval) {
+                    // oxlint-disable-next-line radix -- Preserve the existing decimal and hexadecimal header parsing.
+                    const headerIntervalMs = Number.parseInt(headerInterval);
+                    if (headerIntervalMs >= 0 && headerIntervalMs <= 2147483647) {
+                        sleepInterval = headerIntervalMs;
+                    }
+                }
+            }
+            const signal = options && Object.prototype.propertyIsEnumerable.call(options, 'signal') ? options.signal : undefined;
+            // oxlint-disable-next-line no-await-in-loop -- Each poll waits or aborts before the next request.
+            await (signal ? sleepUntilAborted(sleepInterval, signal) : sleep(sleepInterval));
+        }
+        else if (terminalStatuses.includes(status)) {
+            return data;
+        }
+    }
+}
+
+/**
+ * Polls an assistant run through the resource's retrieve method, preserving the
+ * original params object, request-header merge, and terminal run states.
+ *
+ * @internal
+ */
+function pollAssistantRun(resource, runID, params, options) {
+    return pollWithResponse((headers) => resource.retrieve(runID, params, {
+        ...options,
+        headers: { ...options?.headers, ...headers },
+    }), ['queued', 'in_progress', 'cancelling'], ['requires_action', 'incomplete', 'cancelled', 'completed', 'failed', 'expired'], options);
 }
 
 const fromBase64 = (str) => {
@@ -49435,8 +51667,21 @@ const fromBase64 = (str) => {
     }
     throw new OpenAIError('Cannot decode base64 string; Expected `Buffer` or `atob` to be defined');
 };
+// Array.from grows the result as it consumes the typed array iterator.
+function copyFloats(values) {
+    const result = new Array(values.length);
+    for (let i = 0; i < values.length; i++) {
+        // Array.from creates own properties even if a prototype defines a
+        // read-only index or a setter. Preserve that behavior on unusual hosts.
+        if (i in Array.prototype) {
+            return Array.from(values);
+        }
+        result[i] = values[i];
+    }
+    return result;
+}
 /**
- * Converts a Base64 encoded string to a Float32Array.
+ * Converts a Base64 encoded string to an array of Float32 values.
  * @param base64Str - The Base64 encoded string.
  * @returns An Array of numbers interpreted as Float32 values.
  */
@@ -49447,7 +51692,7 @@ const toFloat32Array = (base64Str) => {
         if (buf.length % Float32Array.BYTES_PER_ELEMENT !== 0) {
             throw new RangeError('Invalid base64-encoded float32 array: byte length must be a multiple of 4');
         }
-        return Array.from(new Float32Array(buf.buffer, buf.byteOffset, buf.length / Float32Array.BYTES_PER_ELEMENT));
+        return copyFloats(new Float32Array(buf.buffer, buf.byteOffset, buf.length / Float32Array.BYTES_PER_ELEMENT));
     }
     else {
         // for legacy web platform APIs
@@ -49457,7 +51702,7 @@ const toFloat32Array = (base64Str) => {
         for (let i = 0; i < len; i++) {
             bytes[i] = binaryStr.charCodeAt(i);
         }
-        return Array.from(new Float32Array(bytes.buffer));
+        return copyFloats(new Float32Array(bytes.buffer));
     }
 };
 
@@ -50491,196 +52736,9 @@ _AssistantStream_addEvent = function _AssistantStream_addEvent(event) {
     }
 };
 
-function sleepUntilAborted(milliseconds, signal) {
-    // oxlint-disable-next-line promise/avoid-new -- Timer and abort callbacks need a portable Promise bridge.
-    return new Promise((resolve, reject) => {
-        let timer;
-        let registered;
-        let settled = false;
-        const removeAbortListener = (listener) => {
-            try {
-                signal.removeEventListener('abort', listener);
-            }
-            catch {
-                // Caller-controlled cleanup must never prevent the polling promise from settling.
-            }
-        };
-        const cleanup = () => {
-            if (timer !== undefined) {
-                clearTimeout(timer);
-                timer = undefined;
-            }
-            if (registered) {
-                const listener = registered;
-                registered = undefined;
-                removeAbortListener(listener);
-            }
-        };
-        const abort = () => {
-            if (settled) {
-                return;
-            }
-            settled = true;
-            cleanup();
-            try {
-                const error = new APIUserAbortError();
-                Object.defineProperty(error, 'cause', {
-                    value: signal.reason,
-                    writable: true,
-                    configurable: true,
-                });
-                reject(error);
-            }
-            catch (error) {
-                reject(error);
-            }
-        };
-        if (signal.aborted) {
-            abort();
-            return;
-        }
-        timer = setTimeout(() => {
-            if (settled) {
-                return;
-            }
-            settled = true;
-            cleanup();
-            resolve();
-        }, milliseconds);
-        registered = abort;
-        try {
-            signal.addEventListener('abort', abort, { once: true });
-            if (settled) {
-                removeAbortListener(abort);
-            }
-            else if (signal.aborted) {
-                abort();
-            }
-        }
-        catch (error) {
-            if (settled) {
-                removeAbortListener(abort);
-            }
-            else {
-                settled = true;
-                cleanup();
-                reject(error);
-            }
-        }
-    });
-}
-/**
- * Repeatedly retrieves a lifecycle resource using the existing polling-helper
- * headers. Intermediate states wait for the explicit interval (including zero),
- * the server interval, or five-second default; terminal states return the same parsed object.
- * The caller's signal interrupts intermediate waits, unknown states retry
- * immediately, and retrieval errors propagate unchanged.
- *
- * @internal
- */
-async function pollWithResponse(retrieve, intermediateStatuses, terminalStatuses, options) {
-    const headers = buildHeaders([
-        options?.headers,
-        {
-            'X-Stainless-Poll-Helper': 'true',
-            'X-Stainless-Custom-Poll-Interval': options?.pollIntervalMs?.toString() ?? undefined,
-        },
-    ]);
-    while (true) {
-        // oxlint-disable-next-line no-await-in-loop -- Each poll depends on the previous response.
-        const { data, response } = await retrieve(headers).withResponse();
-        const { status } = data;
-        if (intermediateStatuses.includes(status)) {
-            let sleepInterval = 5000;
-            const pollIntervalMs = options?.pollIntervalMs;
-            if (pollIntervalMs || pollIntervalMs === 0) {
-                sleepInterval = pollIntervalMs;
-            }
-            else {
-                const headerInterval = response.headers.get('openai-poll-after-ms');
-                if (headerInterval) {
-                    // oxlint-disable-next-line radix -- Preserve the existing decimal and hexadecimal header parsing.
-                    const headerIntervalMs = Number.parseInt(headerInterval);
-                    if (!Number.isNaN(headerIntervalMs)) {
-                        sleepInterval = headerIntervalMs;
-                    }
-                }
-            }
-            const signal = options && Object.prototype.propertyIsEnumerable.call(options, 'signal') ? options.signal : undefined;
-            // oxlint-disable-next-line no-await-in-loop -- Each poll waits or aborts before the next request.
-            await (signal ? sleepUntilAborted(sleepInterval, signal) : sleep(sleepInterval));
-        }
-        else if (terminalStatuses.includes(status)) {
-            return data;
-        }
-    }
-}
-
-/**
- * Polls an assistant run through the resource's retrieve method, preserving the
- * original params object, request-header merge, and terminal run states.
- *
- * @internal
- */
-function pollAssistantRun(resource, runID, params, options) {
-    return pollWithResponse((headers) => resource.retrieve(runID, params, {
-        ...options,
-        headers: { ...options?.headers, ...headers },
-    }), ['queued', 'in_progress', 'cancelling'], ['requires_action', 'incomplete', 'cancelled', 'completed', 'failed', 'expired'], options);
-}
-
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$h = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$h(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$h.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$h.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
+function withBodyFinalization$8(options, finalization) {
+    return { ...options, __metadata: { ...options.__metadata, ...finalization } };
 }
 /**
  * Build Assistants that can call models and use tools.
@@ -50694,7 +52752,7 @@ let Runs$1 = class Runs extends APIResource {
     }
     create(threadID, params, options) {
         const { include, ...body } = params;
-        return this._client.post(path `/threads/${threadID}/runs`, {
+        return this._client.post(path `/threads/${threadID}/runs`, Promise.resolve(options).then((options) => withBodyFinalization$8({
             query: { include },
             body,
             ...options,
@@ -50702,70 +52760,14 @@ let Runs$1 = class Runs extends APIResource {
             stream: params.stream ?? false,
             __synthesizeEventData: true,
             __security: { bearerAuth: true },
-        });
+        }, { streamFromBody: true })));
     }
     /**
-     * Retrieves a run.
-     *
-     * @deprecated The Assistants API is deprecated in favor of the Responses API
-     */
-    retrieve(runID, params, options) {
-        const { thread_id } = params;
-        return this._client.get(path `/threads/${thread_id}/runs/${runID}`, {
-            ...options,
-            headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
-            __security: { bearerAuth: true },
-        });
-    }
-    /**
-     * Modifies a run.
-     *
-     * @deprecated The Assistants API is deprecated in favor of the Responses API
-     */
-    update(runID, params, options) {
-        const { thread_id, ...body } = params;
-        return this._client.post(path `/threads/${thread_id}/runs/${runID}`, {
-            body,
-            ...options,
-            headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
-            __security: { bearerAuth: true },
-        });
-    }
-    list(threadID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$h(query, ['after', 'before', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
-            query = {};
-        }
-        query = query;
-        return this._client.getAPIList(path `/threads/${threadID}/runs`, (CursorPage), {
-            query,
-            ...options,
-            headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
-            __security: { bearerAuth: true },
-        });
-    }
-    /**
-     * Cancels a run that is `in_progress`.
-     *
-     * @deprecated The Assistants API is deprecated in favor of the Responses API
-     */
-    cancel(runID, params, options) {
-        const { thread_id } = params;
-        return this._client.post(path `/threads/${thread_id}/runs/${runID}/cancel`, {
-            ...options,
-            headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
-            __security: { bearerAuth: true },
-        });
-    }
-    /**
-     * A helper to create a run an poll for a terminal state. More information on Run
-     * lifecycles can be found here:
-     * https://platform.openai.com/docs/assistants/how-it-works/runs-and-run-steps
+     * A helper to create a run and poll until it reaches a terminal state.
      */
     async createAndPoll(threadId, body, options) {
-        const run = await this.create(threadId, body, options);
-        return await this.poll(run.id, { thread_id: threadId }, options);
+        const created = await this.create(threadId, body, options);
+        return await this.poll(created.id, { thread_id: threadId }, options);
     }
     /**
      * Create a Run stream
@@ -50774,6 +52776,69 @@ let Runs$1 = class Runs extends APIResource {
      */
     createAndStream(threadId, body, options) {
         return AssistantStream.createAssistantStream(threadId, this._client.beta.threads.runs, body, options);
+    }
+    /**
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Retrieves a run.
+     *
+     * @deprecated The Assistants API is deprecated in favor of the Responses API
+     */
+    retrieve(runID, params, options) {
+        const { thread_id } = params;
+        return this._client.get(path `/threads/${thread_id}/runs/${runID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Modifies a run.
+     *
+     * @deprecated The Assistants API is deprecated in favor of the Responses API
+     */
+    update(runID, params, options) {
+        const { thread_id, ...body } = params;
+        return this._client.post(path `/threads/${thread_id}/runs/${runID}`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    list(threadID, query = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList(path `/threads/${threadID}/runs`, (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
+    }
+    /**
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Cancels a run that is `in_progress`.
+     *
+     * @deprecated The Assistants API is deprecated in favor of the Responses API
+     */
+    cancel(runID, params, options) {
+        const { thread_id } = params;
+        return this._client.post(path `/threads/${thread_id}/runs/${runID}/cancel`, Promise.resolve(options).then((options) => ({
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * A helper to poll a run status until it reaches a terminal state. More
@@ -50791,23 +52856,21 @@ let Runs$1 = class Runs extends APIResource {
     }
     submitToolOutputs(runID, params, options) {
         const { thread_id, ...body } = params;
-        return this._client.post(path `/threads/${thread_id}/runs/${runID}/submit_tool_outputs`, {
+        return this._client.post(path `/threads/${thread_id}/runs/${runID}/submit_tool_outputs`, Promise.resolve(options).then((options) => withBodyFinalization$8({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             stream: params.stream ?? false,
             __synthesizeEventData: true,
             __security: { bearerAuth: true },
-        });
+        }, { streamFromBody: true })));
     }
     /**
-     * A helper to submit a tool output to a run and poll for a terminal run state.
-     * More information on Run lifecycles can be found here:
-     * https://platform.openai.com/docs/assistants/how-it-works/runs-and-run-steps
+     * A helper to submit tool outputs and poll the run to a terminal state.
      */
     async submitToolOutputsAndPoll(runId, params, options) {
-        const run = await this.submitToolOutputs(runId, params, options);
-        return await this.poll(run.id, params, options);
+        const completed = await this.submitToolOutputs(runId, params, options);
+        return await this.poll(completed.id, params, options);
     }
     /**
      * Submit the tool outputs from a previous run and stream the run to a terminal
@@ -50821,6 +52884,9 @@ let Runs$1 = class Runs extends APIResource {
 Runs$1.Steps = Steps;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+function withBodyFinalization$7(options, finalization) {
+    return { ...options, __metadata: { ...options.__metadata, ...finalization } };
+}
 /**
  * Build Assistants that can call models and use tools.
  *
@@ -50833,64 +52899,76 @@ class Threads extends APIResource {
         this.messages = new Messages(this._client);
     }
     /**
-     * Create a thread.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Create a thread.
      *
      * @deprecated The Assistants API is deprecated in favor of the Responses API
      */
     create(body = {}, options) {
-        return this._client.post('/threads', {
+        return this._client.post('/threads', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
-     * Retrieves a thread.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Retrieves a thread.
      *
      * @deprecated The Assistants API is deprecated in favor of the Responses API
      */
     retrieve(threadID, options) {
-        return this._client.get(path `/threads/${threadID}`, {
+        return this._client.get(path `/threads/${threadID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
-     * Modifies a thread.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Modifies a thread.
      *
      * @deprecated The Assistants API is deprecated in favor of the Responses API
      */
     update(threadID, body, options) {
-        return this._client.post(path `/threads/${threadID}`, {
+        return this._client.post(path `/threads/${threadID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
-     * Delete a thread.
+     * The Assistants API shut down on August 26, 2026.
+     * [Migrate to Responses and Conversations](https://developers.openai.com/api/docs/assistants/migration).
+     *
+     * Historical operation — Delete a thread.
      *
      * @deprecated The Assistants API is deprecated in favor of the Responses API
      */
     delete(threadID, options) {
-        return this._client.delete(path `/threads/${threadID}`, {
+        return this._client.delete(path `/threads/${threadID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     createAndRun(body, options) {
-        return this._client.post('/threads/runs', {
+        return this._client.post('/threads/runs', Promise.resolve(options).then((options) => withBodyFinalization$7({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             stream: body.stream ?? false,
             __synthesizeEventData: true,
             __security: { bearerAuth: true },
-        });
+        }, { streamFromBody: true })));
     }
     /**
      * A helper to create a thread, start a run and then poll for a terminal state.
@@ -50911,6 +52989,71 @@ class Threads extends APIResource {
 Threads.Runs = Runs$1;
 Threads.Messages = Messages;
 
+let Sessions$1 = class Sessions extends APIResource {
+    /**
+     * Create an ephemeral API token for use in client-side applications with the
+     * Realtime API. Can be configured with the same session parameters as the
+     * `session.update` client event.
+     *
+     * It responds with a session object, plus a `client_secret` key which contains a
+     * usable ephemeral API token that can be used to authenticate browser clients for
+     * the Realtime API.
+     *
+     * @example
+     * ```ts
+     * const session =
+     *   await client.beta.realtime.sessions.create();
+     * ```
+     */
+    create(body, options) {
+        return this._client.post('/realtime/sessions', {
+            body,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
+            __security: { bearerAuth: true },
+        });
+    }
+};
+
+class TranscriptionSessions extends APIResource {
+    /**
+     * Create an ephemeral API token for use in client-side applications with the
+     * Realtime API specifically for realtime transcriptions. Can be configured with
+     * the same session parameters as the `transcription_session.update` client event.
+     *
+     * It responds with a session object, plus a `client_secret` key which contains a
+     * usable ephemeral API token that can be used to authenticate browser clients for
+     * the Realtime API.
+     *
+     * @example
+     * ```ts
+     * const transcriptionSession =
+     *   await client.beta.realtime.transcriptionSessions.create();
+     * ```
+     */
+    create(body, options) {
+        return this._client.post('/realtime/transcription_sessions', {
+            body,
+            ...options,
+            headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
+            __security: { bearerAuth: true },
+        });
+    }
+}
+
+/**
+ * @deprecated Realtime has now launched and is generally available. The old beta API is now deprecated.
+ */
+let Realtime$1 = class Realtime extends APIResource {
+    constructor() {
+        super(...arguments);
+        this.sessions = new Sessions$1(this._client);
+        this.transcriptionSessions = new TranscriptionSessions(this._client);
+    }
+};
+Realtime$1.Sessions = Sessions$1;
+Realtime$1.TranscriptionSessions = TranscriptionSessions;
+
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 class Beta extends APIResource {
     constructor() {
@@ -50923,6 +53066,7 @@ class Beta extends APIResource {
         this.threads = new Threads(this._client);
     }
 }
+// Frozen legacy SDK namespace contract; the model definitions remain at their existing owner.
 Beta.Realtime = Realtime$1;
 Beta.Agents = Agents;
 Beta.Responses = Responses$1;
@@ -50931,17 +53075,15 @@ Beta.Assistants = Assistants;
 Beta.Threads = Threads;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+function withBodyFinalization$6(options, finalization) {
+    return { ...options, __metadata: { ...options.__metadata, ...finalization } };
+}
 /**
  * Given a prompt, the model will return one or more predicted completions, and can also return the probabilities of alternative tokens at each position.
  */
 class Completions extends APIResource {
     create(body, options) {
-        return this._client.post('/completions', {
-            body,
-            ...options,
-            stream: body.stream ?? false,
-            __security: { bearerAuth: true },
-        });
+        return this._client.post('/completions', Promise.resolve(options).then((options) => withBodyFinalization$6({ body, ...options, stream: body.stream ?? false, __security: { bearerAuth: true } }, { streamFromBody: true })));
     }
 }
 
@@ -50952,67 +53094,18 @@ let Content$2 = class Content extends APIResource {
      */
     retrieve(fileID, params, options) {
         const { container_id } = params;
-        return this._client.get(path `/containers/${container_id}/files/${fileID}/content`, {
+        return this._client.get(path `/containers/${container_id}/files/${fileID}/content`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ Accept: 'application/binary' }, options?.headers]),
             __security: { bearerAuth: true },
             __binaryResponse: true,
-        });
+        })));
     }
 };
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$g = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$g(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$g.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$g.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
+function withBodyFinalization$5(options, finalization) {
+    return { ...options, __metadata: { ...options.__metadata, ...finalization } };
 }
 let Files$2 = class Files extends APIResource {
     constructor() {
@@ -51026,98 +53119,46 @@ let Files$2 = class Files extends APIResource {
      * a JSON request with a file ID.
      */
     create(containerID, body, options) {
-        return this._client.post(path `/containers/${containerID}/files`, maybeMultipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client));
+        return this._client.post(path `/containers/${containerID}/files`, Promise.resolve(options).then((options) => maybeMultipartFormRequestOptions(withBodyFinalization$5({ body, ...options, __security: { bearerAuth: true } }, { finalizeMultipart: true }), this._client)));
     }
     /**
      * Retrieve Container File
      */
     retrieve(fileID, params, options) {
         const { container_id } = params;
-        return this._client.get(path `/containers/${container_id}/files/${fileID}`, {
+        return this._client.get(path `/containers/${container_id}/files/${fileID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     list(containerID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$g(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList(path `/containers/${containerID}/files`, (CursorPage), {
+        return this._client.getAPIList(path `/containers/${containerID}/files`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Delete Container File
      */
     delete(fileID, params, options) {
         const { container_id } = params;
-        return this._client.delete(path `/containers/${container_id}/files/${fileID}`, {
+        return this._client.delete(path `/containers/${container_id}/files/${fileID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ Accept: '*/*' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
 };
 Files$2.Content = Content$2;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$f = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$f(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$f.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$f.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 class Containers extends APIResource {
     constructor() {
         super(...arguments);
@@ -51127,39 +53168,43 @@ class Containers extends APIResource {
      * Create Container
      */
     create(body, options) {
-        return this._client.post('/containers', { body, ...options, __security: { bearerAuth: true } });
+        return this._client.post('/containers', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Retrieve Container
      */
     retrieve(containerID, options) {
-        return this._client.get(path `/containers/${containerID}`, {
+        return this._client.get(path `/containers/${containerID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$f(query, ['after', 'limit', 'name', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'name', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/containers', (CursorPage), {
+        return this._client.getAPIList('/containers', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Delete Container
      */
     delete(containerID, options) {
-        return this._client.delete(path `/containers/${containerID}`, {
+        return this._client.delete(path `/containers/${containerID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ Accept: '*/*' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
 }
 Containers.Files = Files$2;
@@ -51178,63 +53223,11 @@ class ContentProvenanceChecks extends APIResource {
      * company's model, which the tool currently does not detect.
      */
     create(body, options) {
-        return this._client.post('/content_provenance_checks', multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client));
+        return this._client.post('/content_provenance_checks', Promise.resolve(options).then((options) => multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
     }
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$e = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$e(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$e.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$e.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 /**
  * Manage conversations and conversation items.
  */
@@ -51244,42 +53237,46 @@ class Items extends APIResource {
      */
     create(conversationID, params, options) {
         const { include, ...body } = params;
-        return this._client.post(path `/conversations/${conversationID}/items`, {
+        return this._client.post(path `/conversations/${conversationID}/items`, Promise.resolve(options).then((options) => ({
             query: { include },
             body,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Get a single item from a conversation with the given IDs.
      */
     retrieve(itemID, params, options) {
         const { conversation_id, ...query } = params;
-        return this._client.get(path `/conversations/${conversation_id}/items/${itemID}`, {
+        return this._client.get(path `/conversations/${conversation_id}/items/${itemID}`, Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     list(conversationID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$e(query, ['after', 'include', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'include', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList(path `/conversations/${conversationID}/items`, (ConversationCursorPage), { query, ...options, __security: { bearerAuth: true } });
+        return this._client.getAPIList(path `/conversations/${conversationID}/items`, (ConversationCursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Delete an item from a conversation with the given IDs.
      */
     delete(itemID, params, options) {
         const { conversation_id } = params;
-        return this._client.delete(path `/conversations/${conversation_id}/items/${itemID}`, {
+        return this._client.delete(path `/conversations/${conversation_id}/items/${itemID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
 }
 
@@ -51296,38 +53293,57 @@ class Conversations extends APIResource {
      * Create a conversation.
      */
     create(body = {}, options) {
-        return this._client.post('/conversations', { body, ...options, __security: { bearerAuth: true } });
+        return this._client.post('/conversations', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Get a conversation
      */
     retrieve(conversationID, options) {
-        return this._client.get(path `/conversations/${conversationID}`, {
+        return this._client.get(path `/conversations/${conversationID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Update a conversation
      */
     update(conversationID, body, options) {
-        return this._client.post(path `/conversations/${conversationID}`, {
+        return this._client.post(path `/conversations/${conversationID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Delete a conversation. Items in the conversation will not be deleted.
      */
     delete(conversationID, options) {
-        return this._client.delete(path `/conversations/${conversationID}`, {
+        return this._client.delete(path `/conversations/${conversationID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
 }
 Conversations.Items = Items;
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+class Decisions extends APIResource {
+    /**
+     * Use this endpoint to quickly answer classification or scoring questions about
+     * some input. You can ask multiple questions in one request.
+     */
+    create(body, options) {
+        return this._client.post('/decisions', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { bearerAuth: true },
+        })));
+    }
+}
 
 /**
  * Sends the optimized embeddings request while preserving explicit encodings and
@@ -51396,82 +53412,48 @@ class Embeddings extends APIResource {
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 /**
  * Manage and run evals in the OpenAI platform.
+ *
+ * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
  */
 class OutputItems extends APIResource {
     /**
      * Get an evaluation run output item by ID.
+     *
+     * The Evals API shut down on November 30, 2026.
+     * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
+     *
+     * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     retrieve(outputItemID, params, options) {
         const { eval_id, run_id } = params;
-        return this._client.get(path `/evals/${eval_id}/runs/${run_id}/output_items/${outputItemID}`, {
+        return this._client.get(path `/evals/${eval_id}/runs/${run_id}/output_items/${outputItemID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Get a list of output items for an evaluation run.
+     *
+     * The Evals API shut down on November 30, 2026.
+     * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
+     *
+     * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     list(runID, params, options) {
         const { eval_id, ...query } = params;
-        return this._client.getAPIList(path `/evals/${eval_id}/runs/${runID}/output_items`, (CursorPage), { query, ...options, __security: { bearerAuth: true } });
+        return this._client.getAPIList(path `/evals/${eval_id}/runs/${runID}/output_items`, (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$d = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$d(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$d.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$d.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 /**
  * Manage and run evals in the OpenAI platform.
+ *
+ * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
  */
 class Runs extends APIResource {
     constructor() {
@@ -51482,115 +53464,85 @@ class Runs extends APIResource {
      * Kicks off a new run for a given evaluation, specifying the data source, and what
      * model configuration to use to test. The datasource will be validated against the
      * schema specified in the config of the evaluation.
+     *
+     * The Evals API shut down on November 30, 2026.
+     * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
+     *
+     * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     create(evalID, body, options) {
-        return this._client.post(path `/evals/${evalID}/runs`, {
+        return this._client.post(path `/evals/${evalID}/runs`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Get an evaluation run by ID.
+     *
+     * The Evals API shut down on November 30, 2026.
+     * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
+     *
+     * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     retrieve(runID, params, options) {
         const { eval_id } = params;
-        return this._client.get(path `/evals/${eval_id}/runs/${runID}`, {
+        return this._client.get(path `/evals/${eval_id}/runs/${runID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     list(evalID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$d(query, ['after', 'limit', 'order', 'status'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'status'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList(path `/evals/${evalID}/runs`, (CursorPage), {
+        return this._client.getAPIList(path `/evals/${evalID}/runs`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Delete an eval run.
+     *
+     * The Evals API shut down on November 30, 2026.
+     * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
+     *
+     * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     delete(runID, params, options) {
         const { eval_id } = params;
-        return this._client.delete(path `/evals/${eval_id}/runs/${runID}`, {
+        return this._client.delete(path `/evals/${eval_id}/runs/${runID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Cancel an ongoing evaluation run.
+     *
+     * The Evals API shut down on November 30, 2026.
+     * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
+     *
+     * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     cancel(runID, params, options) {
         const { eval_id } = params;
-        return this._client.post(path `/evals/${eval_id}/runs/${runID}`, {
+        return this._client.post(path `/evals/${eval_id}/runs/${runID}/cancel`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
 }
 Runs.OutputItems = OutputItems;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$c = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$c(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$c.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$c.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 /**
  * Manage and run evals in the OpenAI platform.
+ *
+ * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
  */
 class Evals extends APIResource {
     constructor() {
@@ -51604,40 +53556,74 @@ class Evals extends APIResource {
      * creating an evaluation, you can run it on different models and model parameters.
      * We support several types of graders and datasources. For more information, see
      * the [Evals guide](https://developers.openai.com/api/docs/guides/evals).
+     *
+     * The Evals API shut down on November 30, 2026.
+     * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
+     *
+     * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     create(body, options) {
-        return this._client.post('/evals', { body, ...options, __security: { bearerAuth: true } });
+        return this._client.post('/evals', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Get an evaluation by ID.
+     *
+     * The Evals API shut down on November 30, 2026.
+     * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
+     *
+     * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     retrieve(evalID, options) {
-        return this._client.get(path `/evals/${evalID}`, { ...options, __security: { bearerAuth: true } });
+        return this._client.get(path `/evals/${evalID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Update certain properties of an evaluation.
+     *
+     * The Evals API shut down on November 30, 2026.
+     * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
+     *
+     * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     update(evalID, body, options) {
-        return this._client.post(path `/evals/${evalID}`, { body, ...options, __security: { bearerAuth: true } });
+        return this._client.post(path `/evals/${evalID}`, Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$c(query, ['after', 'limit', 'order', 'order_by'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'order_by'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/evals', (CursorPage), {
+        return this._client.getAPIList('/evals', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Delete an evaluation.
+     *
+     * The Evals API shut down on November 30, 2026.
+     * [Migrate to Promptfoo](https://developers.openai.com/cookbook/examples/evaluation/moving-from-openai-evals-to-promptfoo).
+     *
+     * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
      */
     delete(evalID, options) {
-        return this._client.delete(path `/evals/${evalID}`, { ...options, __security: { bearerAuth: true } });
+        return this._client.delete(path `/evals/${evalID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 Evals.Runs = Runs;
@@ -51669,58 +53655,6 @@ async function waitForFileProcessing(resource, id, pollInterval, maxWait) {
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$b = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$b(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$b.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$b.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 /**
  * Files are used to upload documents that can be used with features like Assistants and Fine-tuning.
  */
@@ -51755,43 +53689,49 @@ let Files$1 = class Files extends APIResource {
      * storage limits.
      */
     create(body, options) {
-        return this._client.post('/files', multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client));
+        return this._client.post('/files', Promise.resolve(options).then((options) => multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
     }
     /**
      * Returns information about a specific file.
      */
     retrieve(fileID, options) {
-        return this._client.get(path `/files/${fileID}`, { ...options, __security: { bearerAuth: true } });
+        return this._client.get(path `/files/${fileID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$b(query, ['after', 'limit', 'order', 'purpose'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'purpose'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/files', (CursorPage), {
+        return this._client.getAPIList('/files', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Delete a file and remove it from all vector stores.
      */
     delete(fileID, options) {
-        return this._client.delete(path `/files/${fileID}`, { ...options, __security: { bearerAuth: true } });
+        return this._client.delete(path `/files/${fileID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Returns a response containing the contents of the specified file.
      */
     content(fileID, options) {
-        return this._client.get(path `/files/${fileID}/content`, {
+        return this._client.get(path `/files/${fileID}/content`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ Accept: 'application/binary' }, options?.headers]),
             __security: { bearerAuth: true },
             __binaryResponse: true,
-        });
+        })));
     }
     /**
      * Waits for the given file to be processed, default timeout is 30 mins.
@@ -51811,52 +53751,38 @@ class Methods extends APIResource {
  */
 let Graders$1 = class Graders extends APIResource {
     /**
+     * This operation shut down for self-serve fine-tuning on December 15, 2026.
+     * Existing fine-tuned models can serve requests until their base model shuts down.
+     * See the
+     * [fine-tuning deprecation notice](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+     *
      * Run a grader.
      *
-     * @example
-     * ```ts
-     * const response = await client.fineTuning.alpha.graders.run({
-     *   grader: {
-     *     input: 'input',
-     *     name: 'name',
-     *     operation: 'eq',
-     *     reference: 'reference',
-     *     type: 'string_check',
-     *   },
-     *   model_sample: 'model_sample',
-     * });
-     * ```
+     * @deprecated
      */
     run(body, options) {
-        return this._client.post('/fine_tuning/alpha/graders/run', {
+        return this._client.post('/fine_tuning/alpha/graders/run', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
+     * This operation shut down for self-serve fine-tuning on December 15, 2026.
+     * Existing fine-tuned models can serve requests until their base model shuts down.
+     * See the
+     * [fine-tuning deprecation notice](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+     *
      * Validate a grader.
      *
-     * @example
-     * ```ts
-     * const response =
-     *   await client.fineTuning.alpha.graders.validate({
-     *     grader: {
-     *       input: 'input',
-     *       name: 'name',
-     *       operation: 'eq',
-     *       reference: 'reference',
-     *       type: 'string_check',
-     *     },
-     *   });
-     * ```
+     * @deprecated
      */
     validate(body, options) {
-        return this._client.post('/fine_tuning/alpha/graders/validate', {
+        return this._client.post('/fine_tuning/alpha/graders/validate', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
 };
 
@@ -51870,127 +53796,78 @@ class Alpha extends APIResource {
 Alpha.Graders = Graders$1;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$a = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$a(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$a.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$a.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 /**
  * Manage fine-tuning jobs to tailor a model to your specific training data.
  */
 class Permissions extends APIResource {
     /**
+     * This operation shut down for self-serve fine-tuning on December 15, 2026.
+     * Existing fine-tuned models can serve requests until their base model shuts down.
+     * See the
+     * [fine-tuning deprecation notice](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+     *
      * **NOTE:** Calling this endpoint requires an
      * [admin API key](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/admin_api_keys).
      *
      * This enables organization owners to share fine-tuned models with other projects
      * in their organization.
      *
-     * @example
-     * ```ts
-     * // Automatically fetches more pages as needed.
-     * for await (const permissionCreateResponse of client.fineTuning.checkpoints.permissions.create(
-     *   'ft:gpt-4o-mini-2024-07-18:org:weather:B7R9VjQd',
-     *   { project_ids: ['string'] },
-     * )) {
-     *   // ...
-     * }
-     * ```
+     * @deprecated
      */
     create(fineTunedModelCheckpoint, body, options) {
-        return this._client.getAPIList(path `/fine_tuning/checkpoints/${fineTunedModelCheckpoint}/permissions`, (Page), { body, method: 'post', ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.getAPIList(path `/fine_tuning/checkpoints/${fineTunedModelCheckpoint}/permissions`, (Page), Promise.resolve(options).then((options) => ({
+            body,
+            method: 'post',
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
     retrieve(fineTunedModelCheckpoint, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$a(query, ['after', 'limit', 'order', 'project_id'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'project_id'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.get(path `/fine_tuning/checkpoints/${fineTunedModelCheckpoint}/permissions`, {
+        return this._client.get(path `/fine_tuning/checkpoints/${fineTunedModelCheckpoint}/permissions`, Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { adminAPIKeyAuth: true },
-        });
+        })));
     }
     list(fineTunedModelCheckpoint, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$a(query, ['after', 'limit', 'order', 'project_id'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order', 'project_id'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList(path `/fine_tuning/checkpoints/${fineTunedModelCheckpoint}/permissions`, (ConversationCursorPage), { query, ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.getAPIList(path `/fine_tuning/checkpoints/${fineTunedModelCheckpoint}/permissions`, (ConversationCursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
     /**
+     * This operation shut down for self-serve fine-tuning on December 15, 2026.
+     * Existing fine-tuned models can serve requests until their base model shuts down.
+     * See the
+     * [fine-tuning deprecation notice](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+     *
      * **NOTE:** This endpoint requires an
      * [admin API key](https://developers.openai.com/api/reference/resources/admin/subresources/organization/subresources/admin_api_keys).
      *
      * Organization owners can use this endpoint to delete a permission for a
      * fine-tuned model checkpoint.
      *
-     * @example
-     * ```ts
-     * const permission =
-     *   await client.fineTuning.checkpoints.permissions.delete(
-     *     'cp_zc4Q7MP6XxulcVzj4MZdwsAB',
-     *     {
-     *       fine_tuned_model_checkpoint:
-     *         'ft:gpt-4o-mini-2024-07-18:org:weather:B7R9VjQd',
-     *     },
-     *   );
-     * ```
+     * @deprecated
      */
     delete(permissionID, params, options) {
         const { fine_tuned_model_checkpoint } = params;
-        return this._client.delete(path `/fine_tuning/checkpoints/${fine_tuned_model_checkpoint}/permissions/${permissionID}`, { ...options, __security: { adminAPIKeyAuth: true } });
+        return this._client.delete(path `/fine_tuning/checkpoints/${fine_tuned_model_checkpoint}/permissions/${permissionID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { adminAPIKeyAuth: true },
+        })));
     }
 }
 
@@ -52004,126 +53881,26 @@ let Checkpoints$1 = class Checkpoints extends APIResource {
 Checkpoints$1.Permissions = Permissions;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$9 = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$9(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$9.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$9.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 /**
  * Manage fine-tuning jobs to tailor a model to your specific training data.
  */
 class Checkpoints extends APIResource {
     list(fineTuningJobID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$9(query, ['after', 'limit'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList(path `/fine_tuning/jobs/${fineTuningJobID}/checkpoints`, (CursorPage), { query, ...options, __security: { bearerAuth: true } });
+        return this._client.getAPIList(path `/fine_tuning/jobs/${fineTuningJobID}/checkpoints`, (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$8 = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$8(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$8.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$8.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 /**
  * Manage fine-tuning jobs to tailor a model to your specific training data.
  */
@@ -52133,6 +53910,11 @@ class Jobs extends APIResource {
         this.checkpoints = new Checkpoints(this._client);
     }
     /**
+     * This operation shut down for self-serve fine-tuning on December 15, 2026.
+     * Existing fine-tuned models can serve requests until their base model shuts down.
+     * See the
+     * [fine-tuning deprecation notice](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+     *
      * Creates a fine-tuning job which begins the process of creating a new model from
      * a given dataset.
      *
@@ -52141,104 +53923,106 @@ class Jobs extends APIResource {
      *
      * [Learn more about fine-tuning](https://developers.openai.com/api/docs/guides/model-optimization)
      *
-     * @example
-     * ```ts
-     * const fineTuningJob = await client.fineTuning.jobs.create({
-     *   model: 'gpt-4o-mini',
-     *   training_file: 'file-abc123',
-     * });
-     * ```
+     * @deprecated
      */
     create(body, options) {
-        return this._client.post('/fine_tuning/jobs', { body, ...options, __security: { bearerAuth: true } });
+        return this._client.post('/fine_tuning/jobs', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
+     * This operation shut down for self-serve fine-tuning on December 15, 2026.
+     * Existing fine-tuned models can serve requests until their base model shuts down.
+     * See the
+     * [fine-tuning deprecation notice](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+     *
      * Get info about a fine-tuning job.
      *
      * [Learn more about fine-tuning](https://developers.openai.com/api/docs/guides/model-optimization)
      *
-     * @example
-     * ```ts
-     * const fineTuningJob = await client.fineTuning.jobs.retrieve(
-     *   'ft-AF1WoRqd3aJAHsqc9NY7iL8F',
-     * );
-     * ```
+     * @deprecated
      */
     retrieve(fineTuningJobID, options) {
-        return this._client.get(path `/fine_tuning/jobs/${fineTuningJobID}`, {
+        return this._client.get(path `/fine_tuning/jobs/${fineTuningJobID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$8(query, ['after', 'limit', 'metadata'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'metadata'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/fine_tuning/jobs', (CursorPage), {
+        return this._client.getAPIList('/fine_tuning/jobs', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
+     * This operation shut down for self-serve fine-tuning on December 15, 2026.
+     * Existing fine-tuned models can serve requests until their base model shuts down.
+     * See the
+     * [fine-tuning deprecation notice](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+     *
      * Immediately cancel a fine-tune job.
      *
-     * @example
-     * ```ts
-     * const fineTuningJob = await client.fineTuning.jobs.cancel(
-     *   'ft-AF1WoRqd3aJAHsqc9NY7iL8F',
-     * );
-     * ```
+     * @deprecated
      */
     cancel(fineTuningJobID, options) {
-        return this._client.post(path `/fine_tuning/jobs/${fineTuningJobID}/cancel`, {
+        return this._client.post(path `/fine_tuning/jobs/${fineTuningJobID}/cancel`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     listEvents(fineTuningJobID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$8(query, ['after', 'limit'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList(path `/fine_tuning/jobs/${fineTuningJobID}/events`, (CursorPage), { query, ...options, __security: { bearerAuth: true } });
+        return this._client.getAPIList(path `/fine_tuning/jobs/${fineTuningJobID}/events`, (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
+     * This operation shut down for self-serve fine-tuning on December 15, 2026.
+     * Existing fine-tuned models can serve requests until their base model shuts down.
+     * See the
+     * [fine-tuning deprecation notice](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+     *
      * Pause a fine-tune job.
      *
-     * @example
-     * ```ts
-     * const fineTuningJob = await client.fineTuning.jobs.pause(
-     *   'ft-AF1WoRqd3aJAHsqc9NY7iL8F',
-     * );
-     * ```
+     * @deprecated
      */
     pause(fineTuningJobID, options) {
-        return this._client.post(path `/fine_tuning/jobs/${fineTuningJobID}/pause`, {
+        return this._client.post(path `/fine_tuning/jobs/${fineTuningJobID}/pause`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
+     * This operation shut down for self-serve fine-tuning on December 15, 2026.
+     * Existing fine-tuned models can serve requests until their base model shuts down.
+     * See the
+     * [fine-tuning deprecation notice](https://developers.openai.com/api/docs/deprecations#update-to-openais-self-serve-fine-tuning).
+     *
      * Resume a fine-tune job.
      *
-     * @example
-     * ```ts
-     * const fineTuningJob = await client.fineTuning.jobs.resume(
-     *   'ft-AF1WoRqd3aJAHsqc9NY7iL8F',
-     * );
-     * ```
+     * @deprecated
      */
     resume(fineTuningJobID, options) {
-        return this._client.post(path `/fine_tuning/jobs/${fineTuningJobID}/resume`, {
+        return this._client.post(path `/fine_tuning/jobs/${fineTuningJobID}/resume`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
 }
 Jobs.Checkpoints = Checkpoints;
@@ -52272,39 +54056,59 @@ class Graders extends APIResource {
 Graders.GraderModels = GraderModels;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+function withBodyFinalization$4(options, finalization) {
+    return { ...options, __metadata: { ...options.__metadata, ...finalization } };
+}
 /**
  * Given a prompt and/or an input image, the model will generate a new image.
  */
 class Images extends APIResource {
     /**
-     * Creates a variation of a given image. This endpoint only supports `dall-e-2`.
+     * Image variations retired on May 12, 2026. Requests return HTTP 410. Use
+     * [image edits](https://developers.openai.com/api/reference/resources/images/methods/edit)
+     * with `gpt-image-2.6-flare`, a source image and a prompt describing the
+     * variation. Decode `data[0].b64_json` to save the image. The schemas below
+     * describe the historical contract.
      *
-     * @example
-     * ```ts
-     * const imagesResponse = await client.images.createVariation({
-     *   image: fs.createReadStream('otter.png'),
-     * });
-     * ```
+     * @deprecated
      */
     createVariation(body, options) {
-        return this._client.post('/images/variations', multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client));
+        return this._client.post('/images/variations', Promise.resolve(options).then((options) => multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
     }
     edit(body, options) {
-        return this._client.post('/images/edits', multipartFormRequestOptions({
+        return this._client.post('/images/edits', Promise.resolve(options).then((options) => maybeMultipartFormRequestOptions(withBodyFinalization$4(((requestOptions) => {
+            const omitNulls = (value, paths) => {
+                if (value === null || typeof value !== 'object' || Array.isArray(value))
+                    return value;
+                return Object.fromEntries(Object.entries(value).map(([key, field]) => {
+                    const selected = paths.filter((path) => path[0] === key);
+                    if (field === null && selected.some((path) => path.length === 1))
+                        return [key, undefined];
+                    const children = selected.filter((path) => path.length > 1).map((path) => path.slice(1));
+                    return [key, children.length === 0 ? field : omitNulls(field, children)];
+                }));
+            };
+            return {
+                ...requestOptions,
+                body: omitNulls(requestOptions.body ?? {}, [
+                    ['safety_identifier'],
+                    ['complexity'],
+                    ['frame_count'],
+                    ['frame_duration_ms'],
+                    ['svg'],
+                    ['svg', 'reasoning'],
+                ]),
+            };
+        })({
             body,
             ...options,
             stream: body.stream ?? false,
             __metadata: { ...options?.__metadata, ...(body.model == null ? {} : { model: body.model }) },
             __security: { bearerAuth: true },
-        }, this._client));
+        }), { streamFromBody: true, finalizeMultipart: true }), this._client)));
     }
     generate(body, options) {
-        return this._client.post('/images/generations', {
-            body,
-            ...options,
-            stream: body.stream ?? false,
-            __security: { bearerAuth: true },
-        });
+        return this._client.post('/images/generations', Promise.resolve(options).then((options) => withBodyFinalization$4({ body, ...options, stream: body.stream ?? false, __security: { bearerAuth: true } }, { streamFromBody: true })));
     }
 }
 
@@ -52320,17 +54124,17 @@ class Sessions extends APIResource {
      * @example
      * ```ts
      * await client.live.sessions.accept('session_id', {
-     *   session: { model: 'gpt-live-1', type: 'live' },
+     *   session: { model: 'gpt-live-1.2', type: 'live' },
      * });
      * ```
      */
     accept(sessionID, body, options) {
-        return this._client.post(path `/live/sessions/${sessionID}/accept`, {
+        return this._client.post(path `/live/sessions/${sessionID}/accept`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ Accept: '*/*' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Get Live session content
@@ -52345,12 +54149,12 @@ class Sessions extends APIResource {
      * ```
      */
     downloadRecording(sessionID, options) {
-        return this._client.get(path `/live/sessions/${sessionID}/content`, {
+        return this._client.get(path `/live/sessions/${sessionID}/content`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ Accept: 'application/binary' }, options?.headers]),
             __security: { bearerAuth: true },
             __binaryResponse: true,
-        });
+        })));
     }
     /**
      * Fork a stored Live session onto a new WebRTC connection.
@@ -52364,11 +54168,11 @@ class Sessions extends APIResource {
      * ```
      */
     fork(sessionID, body, options) {
-        return this._client.post(path `/live/sessions/${sessionID}/fork`, {
+        return this._client.post(path `/live/sessions/${sessionID}/fork`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * End a SIP call identified by session_id.
@@ -52379,11 +54183,11 @@ class Sessions extends APIResource {
      * ```
      */
     hangup(sessionID, options) {
-        return this._client.post(path `/live/sessions/${sessionID}/hangup`, {
+        return this._client.post(path `/live/sessions/${sessionID}/hangup`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ Accept: '*/*' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Transfer a SIP call to another destination. Supply a nonblank target_uri for the
@@ -52397,12 +54201,12 @@ class Sessions extends APIResource {
      * ```
      */
     refer(sessionID, body, options) {
-        return this._client.post(path `/live/sessions/${sessionID}/refer`, {
+        return this._client.post(path `/live/sessions/${sessionID}/refer`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ Accept: '*/*' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Reject an incoming SIP call. Send a required SIP rejection status_code between
@@ -52416,12 +54220,12 @@ class Sessions extends APIResource {
      * ```
      */
     reject(sessionID, body, options) {
-        return this._client.post(path `/live/sessions/${sessionID}/reject`, {
+        return this._client.post(path `/live/sessions/${sessionID}/reject`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ Accept: '*/*' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
 }
 
@@ -52445,16 +54249,26 @@ class Live extends APIResource {
      * Create a Live WebRTC session. Start with the
      * [Live prompting guide](https://developers.openai.com/api/docs/guides/live-prompting).
      *
+     * For video input on supported models, add a video track alongside audio on the
+     * same WebRTC peer connection before calling `createOffer()`. Keep H.264 enabled
+     * and pass the offer in `transport.sdp`. To start video later, negotiate a
+     * `sendonly` video transceiver in the initial offer and attach the track with
+     * `replaceTrack()`.
+     *
      * @example
      * ```ts
      * const live = await client.live.create({
-     *   session: { model: 'gpt-live-1' },
+     *   session: { model: 'gpt-live-1.2' },
      *   transport: { sdp: 'x', type: 'webrtc' },
      * });
      * ```
      */
     create(body, options) {
-        return this._client.post('/live/sessions', { body, ...options, __security: { bearerAuth: true } });
+        return this._client.post('/live/sessions', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 Live.Sideband = Sideband;
@@ -52471,21 +54285,30 @@ class Models extends APIResource {
      * the owner and permissioning.
      */
     retrieve(model, options) {
-        return this._client.get(path `/models/${model}`, { ...options, __security: { bearerAuth: true } });
+        return this._client.get(path `/models/${model}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Lists the currently available models, and provides basic information about each
      * one such as the owner and availability.
      */
     list(options) {
-        return this._client.getAPIList('/models', (Page), { ...options, __security: { bearerAuth: true } });
+        return this._client.getAPIList('/models', (Page), Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Delete a fine-tuned model. You must have the Owner role in your organization to
      * delete a model.
      */
     delete(model, options) {
-        return this._client.delete(path `/models/${model}`, { ...options, __security: { bearerAuth: true } });
+        return this._client.delete(path `/models/${model}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 
@@ -52500,7 +54323,11 @@ class Moderations extends APIResource {
      * [moderation guide](https://developers.openai.com/api/docs/guides/moderation).
      */
     create(body, options) {
-        return this._client.post('/moderations', { body, ...options, __security: { bearerAuth: true } });
+        return this._client.post('/moderations', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 
@@ -52556,15 +54383,33 @@ class Calls extends APIResource {
      * Create a new Realtime API call over WebRTC and receive the SDP answer needed to
      * complete the peer connection.
      *
+     * The example uses manual turns for live transcription. After each turn, send
+     * `input_audio_buffer.commit` and then `response.create` to trigger a reply. For
+     * automatic replies, omit the optional input transcription and turn detection
+     * settings.
+     *
      * @example
      * ```ts
      * await client.realtime.calls.create({
-     *   sdp: 'sdp',
+     *   sdp: '<SDP offer from RTCPeerConnection.createOffer()>',
+     *   session: {
+     *     type: 'realtime',
+     *     model: 'gpt-realtime-2.1',
+     *     audio: {
+     *       input: {
+     *         transcription: {
+     *           model: 'gpt-live-transcribe',
+     *           languages: ['en'],
+     *         },
+     *         turn_detection: null,
+     *       },
+     *     },
+     *   },
      * });
      * ```
      */
     create(body, options) {
-        return this._client.post('/realtime/calls', encodedMultipartFormRequestOptions({
+        return this._client.post('/realtime/calls', Promise.resolve(options).then((options) => encodedMultipartFormRequestOptions({
             body,
             ...options,
             headers: buildHeaders([{ Accept: 'application/sdp' }, options?.headers]),
@@ -52573,26 +54418,41 @@ class Calls extends APIResource {
         }, this._client, {
             sdp: { content_type: 'application/sdp', json: false },
             session: { content_type: 'application/json', json: true },
-        }, 'sdp'));
+        }, 'sdp')));
     }
     /**
      * Accept an incoming SIP call and configure the realtime session that will handle
      * it.
      *
+     * The example uses manual turns for live transcription. Connect to the call over
+     * the sideband WebSocket. After each turn, send `input_audio_buffer.commit` and
+     * then `response.create` to trigger a reply. For automatic replies, omit the
+     * optional input transcription and turn detection settings.
+     *
      * @example
      * ```ts
      * await client.realtime.calls.accept('call_id', {
      *   type: 'realtime',
+     *   audio: {
+     *     input: {
+     *       transcription: {
+     *         model: 'gpt-live-transcribe',
+     *         languages: ['en'],
+     *       },
+     *       turn_detection: null,
+     *     },
+     *   },
+     *   model: 'gpt-realtime-2.1',
      * });
      * ```
      */
     accept(callID, body, options) {
-        return this._client.post(path `/realtime/calls/${callID}/accept`, {
+        return this._client.post(path `/realtime/calls/${callID}/accept`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ Accept: '*/*' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * End an active Realtime API call, whether it was initiated over SIP or WebRTC.
@@ -52603,11 +54463,11 @@ class Calls extends APIResource {
      * ```
      */
     hangup(callID, options) {
-        return this._client.post(path `/realtime/calls/${callID}/hangup`, {
+        return this._client.post(path `/realtime/calls/${callID}/hangup`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ Accept: '*/*' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Transfer an active SIP call to a new destination using the SIP REFER verb.
@@ -52620,12 +54480,12 @@ class Calls extends APIResource {
      * ```
      */
     refer(callID, body, options) {
-        return this._client.post(path `/realtime/calls/${callID}/refer`, {
+        return this._client.post(path `/realtime/calls/${callID}/refer`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ Accept: '*/*' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Decline an incoming SIP call by returning a SIP status code to the caller.
@@ -52636,17 +54496,17 @@ class Calls extends APIResource {
      * ```
      */
     reject(callID, body = {}, options) {
-        return this._client.post(path `/realtime/calls/${callID}/reject`, {
+        return this._client.post(path `/realtime/calls/${callID}/reject`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ Accept: '*/*' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-class ClientSecrets extends APIResource {
+let ClientSecrets$1 = class ClientSecrets extends APIResource {
     /**
      * Create a Realtime client secret with an associated session configuration.
      *
@@ -52664,38 +54524,318 @@ class ClientSecrets extends APIResource {
      * Returns the created client secret and the effective session object. The client
      * secret is a string that looks like `ek_1234`.
      *
+     * The example uses manual turns for live transcription. After each turn, send
+     * `input_audio_buffer.commit` and then `response.create` to trigger a reply. For
+     * automatic replies, omit the optional input transcription and turn detection
+     * settings.
+     *
      * @example
      * ```ts
      * const clientSecret =
-     *   await client.realtime.clientSecrets.create();
+     *   await client.realtime.clientSecrets.create({
+     *     session: {
+     *       type: 'realtime',
+     *       model: 'gpt-realtime-2.1',
+     *       audio: {
+     *         input: {
+     *           transcription: {
+     *             model: 'gpt-live-transcribe',
+     *             languages: ['en'],
+     *           },
+     *           turn_detection: null,
+     *         },
+     *       },
+     *     },
+     *   });
      * ```
      */
     create(body, options) {
-        return this._client.post('/realtime/client_secrets', {
+        return this._client.post('/realtime/client_secrets', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
+    }
+};
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+class ClientSecrets extends APIResource {
+    /**
+     * Create a Realtime translation client secret with an associated translation
+     * session configuration.
+     *
+     * Client secrets are short-lived tokens that can be passed to a client app, such
+     * as a web frontend or mobile client, which grants access to the Realtime
+     * Translation API without leaking your main API key. You can configure a custom
+     * TTL for each client secret.
+     *
+     * Returns the created client secret and the effective translation session object.
+     * The client secret is a string that looks like `ek_1234`.
+     *
+     * @example
+     * ```ts
+     * const realtimeTranslationClientSecretCreateResponse =
+     *   await client.realtime.translations.clientSecrets.create(
+     *     { session: { model: 'model' } },
+     *   );
+     * ```
+     */
+    create(body, options) {
+        return this._client.post('/realtime/translations/client_secrets', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+class Translations extends APIResource {
+    constructor() {
+        super(...arguments);
+        this.clientSecrets = new ClientSecrets(this._client);
+    }
+}
+Translations.ClientSecrets = ClientSecrets;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 class Realtime extends APIResource {
     constructor() {
         super(...arguments);
-        this.clientSecrets = new ClientSecrets(this._client);
+        this.clientSecrets = new ClientSecrets$1(this._client);
         this.calls = new Calls(this._client);
+        this.translations = new Translations(this._client);
     }
 }
-Realtime.ClientSecrets = ClientSecrets;
+Realtime.ClientSecrets = ClientSecrets$1;
 Realtime.Calls = Calls;
+Realtime.Translations = Translations;
 
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+/**
+ * Create and manage model responses.
+ */
+class InputItems extends APIResource {
+    list(responseID, query = {}, options) {
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'include', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
+            query = {};
+        }
+        query = query;
+        return this._client.getAPIList(path `/responses/${responseID}/input_items`, (CursorPage), Promise.resolve(options).then((options) => ({
+            query,
+            ...options,
+            __security: { bearerAuth: true },
+        })));
+    }
+}
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+/**
+ * Create and manage model responses.
+ */
+class InputTokens extends APIResource {
+    /**
+     * Returns input token counts of the request.
+     *
+     * Returns an object with `object` set to `response.input_tokens` and an
+     * `input_tokens` count.
+     *
+     * @example
+     * ```ts
+     * const response = await client.responses.inputTokens.count();
+     * ```
+     */
+    count(body = {}, options) {
+        return this._client.post('/responses/input_tokens', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { bearerAuth: true },
+        })));
+    }
+}
+
+function isTextFormat(value) {
+    return isObj(value) && typeof value['type'] === 'string';
+}
+/** Select the last visible update to the text format, independently of reasoning updates. */
+function effectiveTextFormat({ body }, parseAs) {
+    if (parseAs === null || !isObj(body)) {
+        return parseAs ?? null;
+    }
+    const { input } = body;
+    if (Array.isArray(input)) {
+        for (let index = input.length - 1; index >= 0; index -= 1) {
+            const item = input[index];
+            if (!isObj(item) || item['type'] !== 'configuration_update') {
+                continue;
+            }
+            const { text } = item;
+            if (!isObj(text)) {
+                continue;
+            }
+            const { format } = text;
+            if (!isTextFormat(format)) {
+                continue;
+            }
+            if (format.type === 'text' && parseAs !== undefined) {
+                throw new OpenAIError('Cannot use parseAs with a plain-text format update.');
+            }
+            return parseAs ?? format;
+        }
+    }
+    const { text } = body;
+    const format = isObj(text) ? text['format'] : null;
+    return parseAs ?? (isTextFormat(format) ? format : null);
+}
+// The text selector already travels from the request serializer to both completion paths.
+// Carry the tool selection on that same per-attempt object without changing its public type.
+const capturedTools = Symbol('response function parsers');
+function hasSerializer(item) {
+    return 'toJSON' in item && typeof item.toJSON === 'function';
+}
+// Project the local history once without reading messages. Keep text separate
+// so unrelated configuration edits cannot invalidate a prepared tool parser.
+function parserHistory({ tools, input, text }) {
+    const changes = [];
+    const formats = [];
+    if (Array.isArray(input)) {
+        for (const [index, original] of input.entries()) {
+            const item = hasSerializer(original) ? original.toJSON(String(index)) : original;
+            if (!item) {
+                continue;
+            }
+            const { type } = item;
+            if (type === 'configuration_update') {
+                const { tools: update, text: format } = item;
+                if (update) {
+                    changes.push({ type, tools: update });
+                }
+                if (format) {
+                    formats.push({ type, text: format });
+                }
+            }
+            else if (type === 'additional_tools' && item.role === 'developer') {
+                changes.push({ type, role: 'developer', tools: item.tools });
+            }
+        }
+    }
+    return { functions: { tools, input: changes }, format: { text, input: formats } };
+}
+function isJSONObjectText(value) {
+    return typeof value === 'string' && value.trimStart().startsWith('{');
+}
+// Signing hooks may send JSON directly. Never consume a request stream or
+// mistake an opaque body for a request that explicitly cleared its tools.
+async function preparedJSON(body) {
+    let raw = body;
+    if (typeof Blob !== 'undefined' && body instanceof Blob) {
+        raw = await body.text();
+    }
+    else if (ArrayBuffer.isView(body)) {
+        raw = decodeUTF8(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
+    }
+    else if (body instanceof ArrayBuffer) {
+        raw = decodeUTF8(new Uint8Array(body));
+    }
+    if (!isJSONObjectText(raw)) {
+        return;
+    }
+    const decoded = safeJSON(raw);
+    return isObj(decoded) ? decoded : undefined;
+}
+function toolHistory(body) {
+    return JSON.stringify(parserHistory(body).functions);
+}
+/** Strip local options and capture the parsers selected by each prepared request. */
+function resolveResponseParseOptions(params, options) {
+    const parseAs = options && hasOwn(options, 'parseAs') ? options.parseAs : undefined;
+    const replay = 'response_id' in params ? parserHistory(params) : undefined;
+    // Reject a visible plain-text reset before making the request.
+    if (parseAs != null) {
+        effectiveTextFormat({ body: replay?.format ?? params }, parseAs);
+    }
+    const requestOptions = { ...options };
+    delete requestOptions.parseAs;
+    function select(prepared, functions) {
+        const format = effectiveTextFormat(prepared, parseAs);
+        return {
+            type: format?.type ?? 'text',
+            $brand: format && '$brand' in format ? format.$brand : undefined,
+            $parseRaw: format && '$parseRaw' in format ? format.$parseRaw : undefined,
+            [capturedTools]: functions ?? activeFunctions(isObj(prepared.body) ? prepared.body : {}),
+        };
+    }
+    if (replay) {
+        // A resumed stream has no POST body. Run the same observer over just
+        // the tool history so nested toJSON methods and local parsers both apply.
+        const history = replay.functions;
+        let functions;
+        observeFunctionTools(history, history, (selected) => {
+            functions = selected;
+        });
+        FallbackEncoder({ body: history, headers: buildHeaders([]) });
+        const format = select({ body: replay.format }, functions);
+        return { getTextFormat: (_prepared) => format, requestOptions };
+    }
+    // A preparation hook can replace input or tools on the original request.
+    // Keep the declarations for matching copies without invoking request getters.
+    const original = {
+        input: Object.getOwnPropertyDescriptor(params, 'input')?.value,
+        tools: Object.getOwnPropertyDescriptor(params, 'tools')?.value,
+    };
+    let captured;
+    let serialized;
+    let encoded;
+    requestOptions.__metadata = {
+        ...options?.__metadata,
+        observeResponseParser(body) {
+            serialized = undefined;
+            observeFunctionTools(body, original, (functions, declarations) => {
+                serialized = { functions, declarations };
+            });
+        },
+        captureResponseParser(prepared, body) {
+            encoded = body;
+            captured = select(prepared, serialized?.functions ?? activeFunctions(params));
+        },
+        async finalizeResponseParser(body) {
+            // Only decode when the normal serializer was skipped or a hook replaced its output.
+            if (!serialized || body !== encoded) {
+                const wire = await preparedJSON(body);
+                const previous = serialized && wire ? await preparedJSON(encoded) : undefined;
+                if (wire && (!previous || toolHistory(wire) !== toolHistory(previous))) {
+                    if (serialized && previous) {
+                        useEncodedToolFields(serialized.declarations, previous);
+                    }
+                    // Match against what prepareOptions actually sent, including parsers
+                    // it introduced. A later replacement must still select its own parser.
+                    const functions = activeFunctions(wire, serialized?.declarations ?? original);
+                    if (captured) {
+                        captured[capturedTools] = functions;
+                    }
+                    else {
+                        captured = select({ body: params }, functions);
+                    }
+                }
+            }
+            encoded = undefined;
+            serialized = undefined;
+        },
+    };
+    return {
+        // Custom transports can skip request serialization.
+        getTextFormat: (prepared) => captured ?? select(prepared),
+        requestOptions,
+    };
+}
 /**
  * Adds parsed-output fields to a response, invoking parsers only when its request
  * includes an auto-parseable text format or strict function tool.
  */
-function maybeParseResponse(response, params) {
-    if (!params || !hasAutoParseableInput(params)) {
+function maybeParseResponse(response, params, format = params && effectiveTextFormat({ body: params })) {
+    if (!params || !hasAutoParseableInput(params, format)) {
         const parsed = {
             ...response,
             output_parsed: null,
@@ -52724,27 +54864,32 @@ function maybeParseResponse(response, params) {
         }
         return parsed;
     }
-    return parseResponse(response, params);
+    return parseResponse(response, params, format);
 }
 /**
  * Parses completed response text and strict function-tool arguments, matching
  * namespaced functions by both namespace and name.
  *
- * Incomplete or nonterminal responses keep their parsed values as `null`, and
+ * Incomplete responses and messages with an explicit non-final phase stay unparsed.
  * `output_parsed` returns the first successfully parsed output-text item.
  */
-function parseResponse(response, params) {
+function parseResponse(response, params, format = effectiveTextFormat({ body: params })) {
     const shouldParse = !response.status || response.status === 'completed';
+    let functions;
     const output = response.output.map((item) => {
         if (item.type === 'function_call') {
-            return shouldParse ? parseToolCall(params, item) : { ...item, parsed_arguments: null };
+            return shouldParse
+                ? parseToolCall((functions ?? (functions = selectedFunctions(params, format))), item)
+                : { ...item, parsed_arguments: null };
         }
         if (item.type === 'message') {
             const content = item.content.map((content) => {
                 if (content.type === 'output_text') {
                     return {
                         ...content,
-                        parsed: shouldParse ? parseTextFormat(params, content.text) : null,
+                        parsed: shouldParse && (item.phase == null || item.phase === 'final_answer')
+                            ? parseResponseFormatContent(format, content.text)
+                            : null,
                     };
                 }
                 return content;
@@ -52779,39 +54924,467 @@ function parseResponse(response, params) {
     // SAFETY: The output_parsed getter was installed immediately above and returns the first parsed content or null.
     return parsed;
 }
-function parseTextFormat(params, content) {
-    return parseResponseFormatContent(params.text?.format, content);
-}
 /** Returns whether the request includes an auto-parseable text format or strict function tool. */
-function hasAutoParseableInput(params) {
-    if (isParseableResponseFormat(params.text?.format)) {
+function hasAutoParseableInput(params, format = effectiveTextFormat({ body: params })) {
+    if (isParseableResponseFormat(format)) {
         return true;
     }
-    return (Array.isArray(params.tools) &&
-        params.tools.some((tool) => isAutoParsableTool(tool) ||
-            (tool.type === 'function' && tool.strict === true) ||
-            (tool.type === 'namespace' &&
-                tool.tools.some((nested) => nested.type === 'function' && (isAutoParsableTool(nested) || nested.strict === true)))));
+    for (const scope of selectedFunctions(params, format).values()) {
+        for (const tool of scope.values()) {
+            if (isAutoParsableTool(tool) || tool.strict === true) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 /** Returns whether a Responses API tool carries the SDK's argument-parser marker. */
 function isAutoParsableTool(tool) {
     return tool?.['$brand'] === 'auto-parseable-tool';
 }
-function getInputToolByName(input_tools, name, namespace) {
-    for (const tool of input_tools) {
-        if (namespace == null) {
-            if (tool.type === 'function' && tool.name === name) {
-                return tool;
+const toolLists = new Set(['tools', 'input', 'add', 'remove', 'replace']);
+const toolObjects = new Set(['tools', 'definition', 'reference']);
+function isToolField(key, value) {
+    if (value === null) {
+        return ['strict', 'parameters', 'description', 'allowed_callers', 'output_schema'].includes(key);
+    }
+    if (key === 'parameters' || key === 'output_schema') {
+        return isObj(value);
+    }
+    if (key === 'allowed_callers') {
+        return Array.isArray(value);
+    }
+    if (key === 'strict' || key === 'defer_loading' || key === 'async') {
+        return typeof value === 'boolean';
+    }
+    return ((key === 'type' || key === 'name' || key === 'namespace' || key === 'role' || key === 'description') &&
+        typeof value === 'string');
+}
+// Remember the source of each snapshot. A tool can appear in several places,
+// and the same parser callback can depend on different receivers.
+const originalTool = Symbol('original function tool');
+function parserIdentity(tool) {
+    return isAutoParsableTool(tool) ? (tool[originalTool] ?? tool) : undefined;
+}
+// Follow the serializer's values after toJSON. Keep schema references only
+// while checking whether a copied declaration still matches its local parser.
+function observeFunctionTools(body, original, capture) {
+    const request = {};
+    const frames = new WeakMap();
+    let started = false;
+    const stop = observeJSONRequestBody(body, {
+        value(holder, key, value) {
+            if (!started) {
+                started = true;
+                if (isObj(value)) {
+                    frames.set(value, request);
+                }
+                return;
             }
+            const parent = frames.get(holder);
+            if (!parent) {
+                return;
+            }
+            if (Array.isArray(parent)) {
+                if (isObj(value)) {
+                    const item = {};
+                    frames.set(value, item);
+                    parent.push(item);
+                }
+                return;
+            }
+            if (parent === request && ((key !== 'input' && key !== 'tools') || !Array.isArray(value))) {
+                return;
+            }
+            if (toolLists.has(key) && Array.isArray(value)) {
+                const items = [];
+                frames.set(value, items);
+                parent[key] = items;
+            }
+            else if (toolObjects.has(key) && isObj(value)) {
+                const item = {};
+                frames.set(value, item);
+                parent[key] = item;
+            }
+            else if (isToolField(key, value)) {
+                parent[key] = value;
+                if (key === 'type' && value === 'function') {
+                    Object.assign(parent, { [originalTool]: holder });
+                    if (isAutoParsableTool(holder)) {
+                        parent['$brand'] = holder.$brand;
+                        parent['$parseRaw'] = holder.$parseRaw.bind(holder);
+                    }
+                }
+            }
+        },
+        complete() {
+            stop();
+            capture(activeFunctions(request, original), request);
+        },
+    });
+    // Serialization is synchronous. Also detach if it throws or the transport uses an opaque body.
+    queueMicrotask(stop);
+}
+function selectedFunctions(params, format) {
+    return format?.[capturedTools] ?? activeFunctions(params);
+}
+// A spread or structured clone drops the non-enumerable Zod callback. Only
+// recover it from the same declaration, never from another same-name update.
+function localTool(body, ...path) {
+    let source = body;
+    for (const key of path) {
+        if (source == null) {
+            return;
         }
-        else if (tool.type === 'namespace' && tool.name === namespace) {
-            return tool.tools.find((nested) => nested.type === 'function' && nested.name === name);
+        source = Object.getOwnPropertyDescriptor(source, key)?.value;
+    }
+    return isObj(source) ? source : undefined;
+}
+// A hook can insert entries into any tool list. Read stored declarations
+// without running request getters again. References have no local parser.
+function* localDeclarations(tools, wrapped = false) {
+    if (!Array.isArray(tools)) {
+        return;
+    }
+    for (let i = 0; i < tools.length; i += 1) {
+        const tool = wrapped ? localTool(tools, i, 'definition') : localTool(tools, i);
+        const type = tool && Object.getOwnPropertyDescriptor(tool, 'type')?.value;
+        const name = tool && Object.getOwnPropertyDescriptor(tool, 'name')?.value;
+        if (tool && (type === 'function' || type === 'namespace') && isToolField('name', name)) {
+            yield { key: `${type}:${name}`, type, tool };
         }
     }
-    return undefined;
 }
-function parseToolCall(params, toolCall) {
-    const inputTool = getInputToolByName(params.tools ?? [], toolCall.name, toolCall.namespace);
+function uniqueLocalTools(tools) {
+    const locals = new Map();
+    for (const { key, tool } of localDeclarations(tools)) {
+        locals.set(key, locals.has(key) ? undefined : tool);
+    }
+    return locals;
+}
+// A preparation hook may move a declaration between tools and input.
+function functionDeclarations({ tools: topLevel, input }) {
+    const groups = new Map();
+    function add(identity, tool) {
+        const group = groups.get(identity) ?? [];
+        group.push(tool);
+        groups.set(identity, group);
+    }
+    function collect(declarations) {
+        for (const { key, type, tool } of declarations) {
+            if (type === 'function') {
+                add(key, tool);
+                continue;
+            }
+            // A namespace member keeps its validator across description, sibling, and operation edits.
+            const members = Object.getOwnPropertyDescriptor(tool, 'tools')?.value;
+            for (const member of localDeclarations(members)) {
+                add(JSON.stringify([key, member.key]), member.tool);
+            }
+        }
+    }
+    for (let i = 0; Array.isArray(input) && i < input.length; i += 1) {
+        const item = localTool(input, i);
+        const tools = item && Object.getOwnPropertyDescriptor(item, 'tools')?.value;
+        if (!item || !tools) {
+            continue;
+        }
+        const type = Object.getOwnPropertyDescriptor(item, 'type')?.value;
+        let operation;
+        if (type === 'configuration_update') {
+            operation = Object.getOwnPropertyDescriptor(tools, 'replace')?.value === undefined ? 'add' : 'replace';
+        }
+        else if (type === 'additional_tools' &&
+            Object.getOwnPropertyDescriptor(item, 'role')?.value === 'developer') {
+            operation = 'developer';
+        }
+        else {
+            continue;
+        }
+        const entries = operation === 'developer' ? tools : Object.getOwnPropertyDescriptor(tools, operation)?.value;
+        collect(localDeclarations(entries, operation !== 'developer'));
+    }
+    const inline = new Set(groups.keys());
+    collect(localDeclarations(topLevel));
+    return { groups, inline };
+}
+// Both views describe the same pre-hook JSON, so each name's occurrences still
+// line up. Keep the observer's local parsers, but never re-run nested serializers.
+function useEncodedToolFields(observed, encoded) {
+    const snapshots = functionDeclarations(encoded).groups;
+    for (const [key, tools] of functionDeclarations(observed).groups) {
+        const group = snapshots.get(key);
+        for (const [index, tool] of tools.entries()) {
+            const snapshot = group?.[index];
+            if (snapshot) {
+                for (const field of ['parameters', 'output_schema', 'allowed_callers']) {
+                    tool[field] = snapshot[field];
+                }
+            }
+        }
+    }
+}
+// Visit each object in the serialized snapshot once. Sort only its own keys,
+// keeping arrays in order and avoiding additional getter or serializer calls.
+function schemaKey(value) {
+    const json = JSON.stringify(value);
+    if (json === undefined) {
+        return json;
+    }
+    return JSON.stringify(JSON.parse(json), (_key, item) => {
+        if (!isObj(item)) {
+            return item;
+        }
+        const keys = Object.keys(item);
+        if (keys.length < 2) {
+            return item;
+        }
+        keys.sort();
+        return Object.fromEntries(keys.map((key) => [key, item[key]]));
+    });
+}
+// Two functions can share a schema but use different local refinements.
+// Compare their declared fields, excluding parser metadata and serializers.
+function declarationKey(tool) {
+    const fields = {};
+    for (const key of [
+        'description',
+        'parameters',
+        'strict',
+        'defer_loading',
+        'async',
+        'allowed_callers',
+        'output_schema',
+    ]) {
+        const value = Object.getOwnPropertyDescriptor(tool, key)?.value;
+        if (isToolField(key, value)) {
+            fields[key] = value;
+        }
+    }
+    return schemaKey(fields);
+}
+function rejectAmbiguousToolCall() {
+    throw new OpenAIError('Ambiguous tool call. Cannot match identical tool definitions to an argument parser. Preserve the original tool objects when preparing the request.');
+}
+function matchDeclarations(declarations, tools) {
+    const matches = new Map();
+    for (const source of declarations) {
+        const id = declarationKey(source);
+        const match = matches.get(id);
+        if (match) {
+            match.count += 1;
+            match.ambiguous || (match.ambiguous = parserIdentity(match.source) !== parserIdentity(source));
+        }
+        else {
+            matches.set(id, { source, count: 1, ambiguous: false, copies: [] });
+        }
+    }
+    for (const tool of tools) {
+        matches.get(declarationKey(tool))?.copies.push(tool);
+    }
+    return matches.values();
+}
+function resolveFunctionParsers(request, original) {
+    if (!original || (!Array.isArray(original.input) && !Array.isArray(request.input))) {
+        return withLocalParser;
+    }
+    const locals = new WeakMap();
+    const sources = functionDeclarations(original);
+    const targets = functionDeclarations(request);
+    // Leave purely top-level tools to the existing unique-name lookup.
+    for (const key of new Set([...sources.inline, ...targets.inline])) {
+        const tools = targets.groups.get(key);
+        const declarations = sources.groups.get(key);
+        if (!tools || !declarations || tools.every(isAutoParsableTool)) {
+            continue;
+        }
+        if (declarations.length === 1 && tools.length === 1 && tools[0]) {
+            locals.set(tools[0], declarations[0]);
+            continue;
+        }
+        // An unmatched or intact plain tool must not inherit the previous top-level parser.
+        for (const tool of tools) {
+            locals.set(tool, undefined);
+        }
+        const intact = new Set(declarations);
+        for (const { source, count, ambiguous, copies } of matchDeclarations(declarations, tools)) {
+            // An extra copy could be a new plain definition or a clone of a parsed tool.
+            const reject = ambiguous || (copies.length > count && isAutoParsableTool(source));
+            for (const tool of copies) {
+                if (intact.has(tool[originalTool] ?? tool) || isAutoParsableTool(tool)) {
+                    continue;
+                }
+                if (reject) {
+                    // Defer the error until the response actually calls this function.
+                    Object.assign(tool, { $brand: 'auto-parseable-tool', $parseRaw: rejectAmbiguousToolCall });
+                }
+                else {
+                    locals.set(tool, source);
+                }
+            }
+        }
+    }
+    return (tool, topLevel) => withLocalParser(tool, locals.has(tool) ? locals.get(tool) : topLevel);
+}
+function withLocalParser(tool, local) {
+    if (isAutoParsableTool(tool) || !isAutoParsableTool(local) || local.name !== tool.name) {
+        return tool;
+    }
+    // The serializer already read accessors. Only compare locally stored flags.
+    for (const key of ['strict', 'defer_loading']) {
+        const flag = Object.getOwnPropertyDescriptor(local, key);
+        if (!flag?.get && flag?.value !== tool[key]) {
+            return tool;
+        }
+    }
+    if (local.parameters !== tool.parameters && schemaKey(local.parameters) !== schemaKey(tool.parameters)) {
+        return tool;
+    }
+    // Only detached serializer snapshots and decoded JSON have a local source.
+    // Keep a recovered parser on that declaration for subsequent hook edits.
+    return Object.assign(tool, {
+        [originalTool]: local,
+        $brand: local.$brand,
+        $parseRaw: local.$parseRaw.bind(local),
+    });
+}
+// Keep disabled definitions available for later references. Only the active set
+// participates in parsing, and neither map mutates the request or copies branded tools.
+function activeFunctions({ tools, input }, original) {
+    const known = new Map();
+    const active = new Map();
+    const resolveParser = resolveFunctionParsers({ tools, input }, original);
+    // Defer removals until replay ends. Restoring a namespace then only has
+    // to forget its pending removals, even for a large catalog.
+    const removed = new WeakMap();
+    function setFunction(scopes, tool, namespace) {
+        let scope = scopes.get(namespace);
+        if (!scope) {
+            scope = new Map();
+            scopes.set(namespace, scope);
+        }
+        scope.set(tool.name, tool);
+        removed.get(scope)?.delete(tool.name);
+    }
+    function define(tool, local) {
+        if (tool.type === 'function') {
+            const selected = resolveParser(tool, local);
+            setFunction(known, selected);
+            setFunction(active, selected);
+        }
+        else if (tool.type === 'namespace') {
+            const functions = new Map();
+            if (!Array.isArray(tool.tools)) {
+                return;
+            }
+            const members = local && Object.getOwnPropertyDescriptor(local, 'name')?.value === tool.name
+                ? Object.getOwnPropertyDescriptor(local, 'tools')?.value
+                : undefined;
+            const sources = uniqueLocalTools(members);
+            for (const nested of tool.tools) {
+                if (nested.type === 'function' && !functions.has(nested.name)) {
+                    functions.set(nested.name, resolveParser(nested, sources.get(`function:${nested.name}`)));
+                }
+            }
+            known.set(tool.name, functions);
+            active.set(tool.name, functions);
+        }
+    }
+    function remove(refs) {
+        for (const ref of refs ?? []) {
+            if (ref.type === 'function') {
+                const scope = active.get(ref.namespace);
+                if (scope?.has(ref.name)) {
+                    const names = removed.get(scope) ?? new Set();
+                    names.add(ref.name);
+                    removed.set(scope, names);
+                }
+            }
+            if (ref.type === 'namespace') {
+                active.delete(ref.name);
+            }
+        }
+    }
+    function restore(ref) {
+        if (ref.type === 'function') {
+            const tool = known.get(ref.namespace)?.get(ref.name);
+            if (tool) {
+                setFunction(active, tool, ref.namespace);
+            }
+        }
+        else if (ref.type === 'namespace') {
+            const functions = known.get(ref.name);
+            if (functions) {
+                removed.delete(functions);
+                active.set(ref.name, functions);
+            }
+        }
+    }
+    function defineTopLevel() {
+        if (!Array.isArray(tools)) {
+            return;
+        }
+        const locals = uniqueLocalTools(original?.tools);
+        // The first matching declaration wins in the top-level array.
+        for (let i = tools.length - 1; i >= 0; i -= 1) {
+            const tool = tools[i];
+            if (tool?.type === 'function' || tool?.type === 'namespace') {
+                const key = `${tool.type}:${tool.name}`;
+                define(tool, locals.get(key));
+                locals.delete(key);
+            }
+        }
+    }
+    defineTopLevel();
+    if (Array.isArray(input)) {
+        for (const item of input) {
+            if (item.type === 'additional_tools' && item.role === 'developer' && Array.isArray(item.tools)) {
+                for (const tool of item.tools) {
+                    define(tool);
+                }
+                continue;
+            }
+            if (item.type !== 'configuration_update' || !item.tools) {
+                continue;
+            }
+            // JSON omits undefined properties. Only a supplied replacement clears the active set.
+            const update = item.tools;
+            if (update.replace === undefined) {
+                remove(update.remove);
+            }
+            else {
+                active.clear();
+            }
+            const operation = update.replace === undefined ? 'add' : 'replace';
+            for (const entry of update[operation] ?? []) {
+                if ('definition' in entry && entry.definition !== undefined) {
+                    define(entry.definition);
+                }
+                else if ('reference' in entry) {
+                    restore(entry.reference);
+                }
+            }
+        }
+    }
+    for (const scope of active.values()) {
+        for (const name of removed.get(scope) ?? []) {
+            scope.delete(name);
+        }
+    }
+    return active;
+}
+function getInputToolByName(tools, { name, namespace }) {
+    const scope = tools.get(namespace ?? undefined);
+    // Hosted discovery exposes a deferred top-level function under its own name.
+    // A declared namespace owns that identity, even if it has no matching function.
+    if (!scope && namespace === name) {
+        const top = tools.get(undefined)?.get(name);
+        return top?.defer_loading ? top : undefined;
+    }
+    return scope?.get(name);
+}
+function parseToolCall(tools, toolCall) {
+    const inputTool = getInputToolByName(tools, toolCall);
     // oxlint-disable-next-line anti-slop/no-known-value-widening -- Parsing replaces the initial null with an arbitrary caller-parser result, so unknown is required.
     let parsedArguments = null;
     if (isAutoParsableTool(inputTool)) {
@@ -52938,6 +55511,10 @@ function getOutputText(context, output) {
     return text;
 }
 function ensureCanonicalOutputText(context, snapshot) {
+    if (context.deferOutputText) {
+        context.canonicalSnapshot = undefined;
+        return;
+    }
     if (context.canonicalSnapshot === snapshot) {
         return;
     }
@@ -52970,6 +55547,9 @@ function cloneResponse(context, response) {
     return snapshot;
 }
 function updateCachedOutputTextLength(context, output, outputIndex, previousText, nextText) {
+    if (context.deferOutputText) {
+        return;
+    }
     const length = context.outputTextLengths.get(output);
     if (length !== undefined) {
         const nextLength = length - previousText.length + nextText.length;
@@ -53011,6 +55591,10 @@ function getPrecedingContentTextLength(context, output, contentIndex, nextText) 
 }
 function updateOutputText(context, snapshot, outputIndex, previousText, nextText, contentIndex) {
     if (previousText === nextText) {
+        return;
+    }
+    if (context.deferOutputText) {
+        context.outputTextDirty = true;
         return;
     }
     const output = snapshot.output[outputIndex];
@@ -53070,7 +55654,7 @@ function getOutputItemIdentityKeys(output, eventType) {
     const identities = [];
     if (hasOwn(output, 'id')) {
         // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Validate untrusted streamed item identifiers and discriminators before mutating the response snapshot.
-        if (typeof output.id !== 'string' || output.id.length === 0) {
+        if (typeof output.id !== 'string' || (output.id.length === 0 && output.type !== 'computer_call')) {
             throw new OpenAIError(`expected a non-empty output item id for ${eventType}`);
         }
         identities.push(`id:${output.id}`);
@@ -53079,8 +55663,10 @@ function getOutputItemIdentityKeys(output, eventType) {
         throw new OpenAIError(`expected a non-empty output item id for ${eventType}`);
     }
     if (hasRoutedOutputCallIdentity(output)) {
-        // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Validate untrusted streamed item identifiers and discriminators before mutating the response snapshot.
-        if (!hasOwn(output, 'call_id') || typeof output.call_id !== 'string' || output.call_id.length === 0) {
+        if (!hasOwn(output, 'call_id') ||
+            // oxlint-disable-next-line anti-slop/no-runtime-typeof -- Validate untrusted streamed call identifiers before mutating the response snapshot.
+            typeof output.call_id !== 'string' ||
+            (output.call_id.length === 0 && output.type !== 'function_call')) {
             throw new OpenAIError(`expected a non-empty output item call_id for ${eventType}`);
         }
         identities.push(`call:${output.type}:${output.call_id}`);
@@ -53184,17 +55770,25 @@ function getExpectedOutputItemType(event) {
     }
     return expectedOutputItemTypes[event.type];
 }
-function validateCompletedOutputItemIdentity(event, snapshot) {
-    const output = getOutput(snapshot, event.output_index);
-    const replacement = event.item;
-    getOutputItemIdentityKeys(output, event.type);
-    getOutputItemIdentityKeys(replacement, event.type);
+// Web search can cite text in function arguments. Emit the citation without attaching it to the call.
+function isFunctionCallCitation(event, output) {
+    if (event.type !== 'response.output_text.annotation.added' ||
+        Object.getOwnPropertyDescriptor(output, 'type')?.value !== 'function_call') {
+        return false;
+    }
+    const annotation = Object.getOwnPropertyDescriptor(event, 'annotation')?.value;
+    return isObj(annotation) && Object.getOwnPropertyDescriptor(annotation, 'type')?.value === 'url_citation';
+}
+function validateResponseOutputItemIdentity(output, replacement, eventType) {
+    getOutputItemIdentityKeys(output, eventType);
+    getOutputItemIdentityKeys(replacement, eventType);
     if (!hasOwn(replacement, 'type') || output.type !== replacement.type) {
         throw new OpenAIError(`expected output item type '${output.type}', got '${replacement.type}'`);
     }
     const outputID = hasOwn(output, 'id') ? output.id : undefined;
     const replacementID = hasOwn(replacement, 'id') ? replacement.id : undefined;
-    if (outputID !== replacementID) {
+    const addsOptionalID = outputID === undefined && (output.type === 'function_call' || output.type === 'custom_tool_call');
+    if (outputID !== replacementID && !addsOptionalID) {
         throw new OpenAIError(`expected output item id '${outputID}', got '${replacementID}'`);
     }
     if (hasRoutedOutputCallIdentity(output) &&
@@ -53205,7 +55799,7 @@ function validateCompletedOutputItemIdentity(event, snapshot) {
 }
 function validateOutputItemIdentity(event, snapshot, rejectInvalidShellTargets) {
     if (event.type === 'response.output_item.done') {
-        validateCompletedOutputItemIdentity(event, snapshot);
+        // Item identity is validated at the shared replacement owner before any update.
         return;
     }
     if (rejectInvalidShellTargets &&
@@ -53235,7 +55829,7 @@ function validateOutputItemIdentity(event, snapshot, rejectInvalidShellTargets) 
         throw new OpenAIError(`expected item_id '${outputID}', got '${itemEvent.item_id}'`);
     }
     const expectedType = getExpectedOutputItemType(itemEvent);
-    if (output.type !== expectedType) {
+    if (output.type !== expectedType && !isFunctionCallCitation(itemEvent, output)) {
         throw new OpenAIError(`expected output item type '${expectedType}', got '${output.type}'`);
     }
 }
@@ -53373,7 +55967,7 @@ function sanitizeResponseEvent(event) {
                 const routingDescriptor = Object.getOwnPropertyDescriptor(event, field);
                 stableValues.set(field, routingDescriptor ? event[field] : undefined);
             }
-            if (type === 'response.output_item.done') {
+            if (type === 'response.output_item.added' || type === 'response.output_item.done') {
                 stableValues.set('item', structuredClone(event.item));
             }
             else if (type === 'response.content_part.added' || type === 'response.content_part.done') {
@@ -53392,12 +55986,35 @@ function sanitizeResponseEvent(event) {
         },
     });
 }
+/** Replace one existing native item, preserving its routing identity and aggregate-text index. */
+function replaceResponseOutputItem(context, snapshot, outputIndex, replacement, updateText = true) {
+    const output = getOutput(snapshot, outputIndex);
+    validateResponseOutputItemIdentity(output, replacement, 'response.output_item.done');
+    if (!hasOwn(output, 'id') && hasOwn(replacement, 'id')) {
+        const { identities } = getResponseOutputIdentityIndex(context, snapshot);
+        addOutputItemIdentities(identities, [`id:${replacement.id}`]);
+    }
+    if (!updateText) {
+        snapshot.output[outputIndex] = replacement;
+        return;
+    }
+    const previousText = getOutputText(context, output);
+    if (output.type === 'message' || replacement.type === 'message') {
+        ensureCanonicalOutputText(context, snapshot);
+    }
+    snapshot.output[outputIndex] = replacement;
+    const nextText = getOutputText(context, replacement);
+    if (context.canonicalSnapshot === snapshot) {
+        context.outputTextIndex.update(outputIndex, nextText.length);
+    }
+    updateOutputText(context, snapshot, outputIndex, previousText, nextText);
+}
 function accumulateOutputItemEvent(event, snapshot, context) {
     switch (event.type) {
         case 'response.output_item.added': {
             validateArrayAppend(snapshot.output, event.output_index, 'output');
             const identityIndex = getResponseOutputIdentityIndex(context, snapshot);
-            const output = structuredClone(event.item);
+            const output = event.item;
             const identities = getOutputItemIdentityKeys(output, event.type);
             assertOutputItemIdentitiesAvailable(identityIndex.identities, identities);
             if (output.type === 'message') {
@@ -53411,23 +56028,17 @@ function accumulateOutputItemEvent(event, snapshot, context) {
                 context.outputTextIndex.append(text.length);
             }
             if (text) {
-                snapshot.output_text += text;
+                if (context.deferOutputText) {
+                    context.outputTextDirty = true;
+                }
+                else {
+                    snapshot.output_text += text;
+                }
             }
             return true;
         }
         case 'response.output_item.done': {
-            const output = getOutput(snapshot, event.output_index);
-            const previousText = getOutputText(context, output);
-            const replacement = event.item;
-            if (output.type === 'message' || replacement.type === 'message') {
-                ensureCanonicalOutputText(context, snapshot);
-            }
-            snapshot.output[event.output_index] = replacement;
-            const nextText = getOutputText(context, replacement);
-            if (context.canonicalSnapshot === snapshot) {
-                context.outputTextIndex.update(event.output_index, nextText.length);
-            }
-            updateOutputText(context, snapshot, event.output_index, previousText, nextText);
+            replaceResponseOutputItem(context, snapshot, event.output_index, event.item);
             return true;
         }
         default: {
@@ -53500,6 +56111,42 @@ function accumulateContentPartDoneEvent(event, snapshot, context) {
         }
     }
 }
+// Streamed logprobs have a looser type than final output: bytes and even the
+// top token fields may be missing. Do not fabricate them in typed SSE snapshots.
+function isLogprobWithBytes(value) {
+    return (isObj(value) &&
+        typeof value['token'] === 'string' &&
+        typeof value['logprob'] === 'number' &&
+        Array.isArray(value['bytes']) &&
+        // oxlint-disable-next-line anti-slop/no-runtime-typeof -- This boundary checks each byte against the generated final-output contract before exposing a typed SSE snapshot.
+        value['bytes'].every((byte) => typeof byte === 'number'));
+}
+function isOutputLogprobs(value) {
+    return (Array.isArray(value) &&
+        value.every((entry) => isLogprobWithBytes(entry) &&
+            'top_logprobs' in entry &&
+            Array.isArray(entry.top_logprobs) &&
+            entry.top_logprobs.every(isLogprobWithBytes)));
+}
+function accumulateOutputLogprobs(content, event) {
+    const logprobs = structuredClone(event.logprobs);
+    if (!isOutputLogprobs(logprobs)) {
+        return;
+    }
+    if (event.type === 'response.output_text.done') {
+        if (logprobs.length > 0 || (Array.isArray(content.logprobs) && content.logprobs.length > 0)) {
+            content.logprobs = logprobs;
+        }
+    }
+    else if (logprobs.length > 0) {
+        if (!Array.isArray(content.logprobs)) {
+            content.logprobs = [];
+        }
+        for (const logprob of logprobs) {
+            content.logprobs.push(logprob);
+        }
+    }
+}
 function accumulateOutputTextEvent(event, snapshot, context) {
     switch (event.type) {
         case 'response.output_text.delta': {
@@ -53509,13 +56156,21 @@ function accumulateOutputTextEvent(event, snapshot, context) {
                 if (content.type !== 'output_text') {
                     throw new OpenAIError(`expected content to be 'output_text', got ${content.type}`);
                 }
+                accumulateOutputLogprobs(content, event);
                 const previousText = content.text;
                 ensureCanonicalOutputText(context, snapshot);
                 content.text = previousText + event.delta;
                 updateCachedOutputTextLength(context, output, event.output_index, previousText, content.text);
                 if (event.output_index === snapshot.output.length - 1 &&
                     event.content_index === output.content.length - 1) {
-                    snapshot.output_text += event.delta;
+                    if (context.deferOutputText) {
+                        if (event.delta !== '') {
+                            context.outputTextDirty = true;
+                        }
+                    }
+                    else {
+                        snapshot.output_text += event.delta;
+                    }
                 }
                 else {
                     updateOutputText(context, snapshot, event.output_index, previousText, content.text, event.content_index);
@@ -53530,6 +56185,7 @@ function accumulateOutputTextEvent(event, snapshot, context) {
                 if (content.type !== 'output_text') {
                     throw new OpenAIError(`expected content to be 'output_text', got ${content.type}`);
                 }
+                accumulateOutputLogprobs(content, event);
                 const previousText = content.text;
                 ensureCanonicalOutputText(context, snapshot);
                 content.text = event.text;
@@ -53915,10 +56571,54 @@ function isIgnoredResponseEvent(event) {
 function createResponseContext() {
     return createCanonicalResponseContext();
 }
-function accumulateResponseWithContext(event, snapshot, context, rejectInvalidShellTargets = false, onSanitizedEvent) {
-    const dispatchEvent = sanitizeResponseEvent(event);
-    if (onSanitizedEvent && dispatchEvent.type !== 'keepalive') {
-        onSanitizedEvent(dispatchEvent);
+function accumulateResponseOutput(dispatchEvent, snapshot, context, rejectInvalidShellTargets) {
+    validateOutputItemIdentity(dispatchEvent, snapshot, rejectInvalidShellTargets);
+    if (accumulateOutputItemEvent(dispatchEvent, snapshot, context)) {
+        return true;
+    }
+    if (accumulateContentPartAddedEvent(dispatchEvent, snapshot, context)) {
+        return true;
+    }
+    if (accumulateContentPartDoneEvent(dispatchEvent, snapshot, context)) {
+        return true;
+    }
+    if (accumulateOutputTextEvent(dispatchEvent, snapshot, context)) {
+        return true;
+    }
+    if (accumulateRefusalAndArgumentsEvent(dispatchEvent, snapshot)) {
+        return true;
+    }
+    if (accumulateShellEvent(dispatchEvent, snapshot)) {
+        return true;
+    }
+    if (accumulateReasoningEvent(dispatchEvent, snapshot)) {
+        return true;
+    }
+    if (accumulateCodeInterpreterEvent(dispatchEvent, snapshot)) {
+        return true;
+    }
+    if (accumulateSearchStatusEvent(dispatchEvent, snapshot)) {
+        return true;
+    }
+    if (accumulateImageAndMcpStatusEvent(dispatchEvent, snapshot)) {
+        return true;
+    }
+    if (isIgnoredResponseEvent(dispatchEvent)) {
+        return true;
+    }
+    return false;
+}
+function accumulateResponseWithContext(event, snapshot, context, rejectInvalidShellTargets = false, prepareSanitizedEvent) {
+    let dispatchEvent = sanitizeResponseEvent(event);
+    if (prepareSanitizedEvent && dispatchEvent.type !== 'keepalive') {
+        const prepared = prepareSanitizedEvent(dispatchEvent);
+        if (prepared === null) {
+            if (!snapshot) {
+                throw new OpenAIError('Cannot ignore a response event before response.created.');
+            }
+            return snapshot;
+        }
+        dispatchEvent = prepared;
     }
     if (!snapshot) {
         if (dispatchEvent.type !== 'response.created') {
@@ -53926,47 +56626,59 @@ function accumulateResponseWithContext(event, snapshot, context, rejectInvalidSh
         }
         return cloneValidatedResponse(context, dispatchEvent.response);
     }
-    validateOutputItemIdentity(dispatchEvent, snapshot, rejectInvalidShellTargets);
-    if (accumulateOutputItemEvent(dispatchEvent, snapshot, context)) {
-        return snapshot;
-    }
-    if (accumulateContentPartAddedEvent(dispatchEvent, snapshot, context)) {
-        return snapshot;
-    }
-    if (accumulateContentPartDoneEvent(dispatchEvent, snapshot, context)) {
-        return snapshot;
-    }
-    if (accumulateOutputTextEvent(dispatchEvent, snapshot, context)) {
-        return snapshot;
-    }
-    if (accumulateRefusalAndArgumentsEvent(dispatchEvent, snapshot)) {
-        return snapshot;
-    }
-    if (accumulateShellEvent(dispatchEvent, snapshot)) {
-        return snapshot;
-    }
-    if (accumulateReasoningEvent(dispatchEvent, snapshot)) {
-        return snapshot;
-    }
-    if (accumulateCodeInterpreterEvent(dispatchEvent, snapshot)) {
-        return snapshot;
-    }
-    if (accumulateSearchStatusEvent(dispatchEvent, snapshot)) {
-        return snapshot;
-    }
-    if (accumulateImageAndMcpStatusEvent(dispatchEvent, snapshot)) {
+    if (accumulateResponseOutput(dispatchEvent, snapshot, context, rejectInvalidShellTargets)) {
         return snapshot;
     }
     if (isResponseLifecycleEvent(dispatchEvent)) {
         return cloneValidatedResponse(context, dispatchEvent.response);
     }
-    if (isIgnoredResponseEvent(dispatchEvent)) {
-        return snapshot;
-    }
     return assertNever();
 }
 
-var _ResponseStream_instances, _ResponseStream_params, _ResponseStream_currentResponseSnapshot, _ResponseStream_finalResponse, _ResponseStream_accumulatorContext, _ResponseStream_beginRequest, _ResponseStream_addEvent, _ResponseStream_endRequest;
+var _ResponseStream_instances, _ResponseStream_params, _ResponseStream_currentResponseSnapshot, _ResponseStream_finalResponse, _ResponseStream_accumulatorContext, _ResponseStream_outputPositions, _ResponseStream_wireByIdentity, _ResponseStream_interimOrderDirty, _ResponseStream_completedOutput, _ResponseStream_unfinishedOutput, _ResponseStream_beginRequest, _ResponseStream_flushOutputText, _ResponseStream_prepareEvent, _ResponseStream_prepareOutputEvent, _ResponseStream_outputAtWireIndex, _ResponseStream_assertComplete, _ResponseStream_recordOutput, _ResponseStream_reorderInterimOutput, _ResponseStream_updateInterimResponse, _ResponseStream_addEvent, _ResponseStream_endRequest;
+const emit = EventStream.prototype._emit;
+const iterate = Stream.prototype[Symbol.asyncIterator];
+// Reading a custom iterator getter here would invoke it twice.
+function isJSONStream(stream) {
+    return (jsonStreams.has(stream) &&
+        !hasOwn(stream, Symbol.asyncIterator) &&
+        Object.getPrototypeOf(stream) === Stream.prototype &&
+        Object.getOwnPropertyDescriptor(Stream.prototype, Symbol.asyncIterator)?.value === iterate);
+}
+// Require every generated native event field here. Unknown hidden transport members remain private.
+const nativeEventFields = {
+    annotation: true,
+    annotation_index: true,
+    arguments: true,
+    background: true,
+    code: true,
+    command: true,
+    command_index: true,
+    content_index: true,
+    delta: true,
+    input: true,
+    item: true,
+    item_id: true,
+    logprobs: true,
+    message: true,
+    obfuscation: true,
+    output: true,
+    output_format: true,
+    output_index: true,
+    param: true,
+    part: true,
+    partial_image_b64: true,
+    partial_image_index: true,
+    quality: true,
+    refusal: true,
+    response: true,
+    sequence_number: true,
+    size: true,
+    status: true,
+    summary_index: true,
+    text: true,
+    type: true,
+};
 /** Streams Responses API events while accumulating the latest response and parsed output. */
 class ResponseStream extends EventStream {
     /** Creates an unstarted stream, retaining request parameters for structured-output parsing. */
@@ -53977,16 +56689,27 @@ class ResponseStream extends EventStream {
         _ResponseStream_currentResponseSnapshot.set(this, void 0);
         _ResponseStream_finalResponse.set(this, void 0);
         _ResponseStream_accumulatorContext.set(this, createResponseContext());
+        _ResponseStream_outputPositions.set(this, new Map());
+        _ResponseStream_wireByIdentity.set(this, new Map());
+        _ResponseStream_interimOrderDirty.set(this, false);
+        _ResponseStream_completedOutput.set(this, new Map());
+        _ResponseStream_unfinishedOutput.set(this, new Map());
         __classPrivateFieldSet(this, _ResponseStream_params, params);
+        this.once('end', () => {
+            __classPrivateFieldGet(this, _ResponseStream_outputPositions, "f").clear();
+            __classPrivateFieldGet(this, _ResponseStream_wireByIdentity, "f").clear();
+            __classPrivateFieldGet(this, _ResponseStream_completedOutput, "f").clear();
+            __classPrivateFieldGet(this, _ResponseStream_unfinishedOutput, "f").clear();
+        });
     }
     /** Starts a new response stream or replays an existing response by its identifier. */
     static createResponse(client, params, options) {
-        // SAFETY: The runner's request path forces stream: true; the constructor retains the same caller parameters for parsing metadata.
-        const runner = new ResponseStream(params);
+        const { getTextFormat, requestOptions } = resolveResponseParseOptions(params, options);
+        const runner = new ResponseStream({});
         runner._run(() => runner._createOrRetrieveResponse(client, params, {
-            ...options,
-            __metadata: { ...options?.__metadata, helperMethod: 'stream' },
-        }));
+            ...requestOptions,
+            __metadata: { ...requestOptions?.__metadata, helperMethod: 'stream' },
+        }, getTextFormat));
         return runner;
     }
     /** Consumes serialized response events from a readable stream in another runtime. */
@@ -53995,36 +56718,60 @@ class ResponseStream extends EventStream {
         runner._run(() => runner._fromReadableStream(stream));
         return runner;
     }
-    async _createOrRetrieveResponse(client, params, options) {
+    async _createOrRetrieveResponse(client, params, options, getTextFormat = resolveResponseParseOptions(params).getTextFormat) {
         this._listenForAbort(options?.signal);
         __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_beginRequest).call(this);
         let stream;
+        let format;
         let starting_after = null;
         if ('response_id' in params) {
+            format = getTextFormat({ body: params });
             // Keep the full replay so that `accumulateResponse()` sees `response.created` and can build
             // complete snapshots before locally filtering events at `starting_after`.
             stream = await client.responses.retrieve(params.response_id, { stream: true }, { ...options, signal: this.controller.signal, stream: true });
             starting_after = params.starting_after ?? null;
         }
         else {
-            stream = await client.responses.create({ ...params, stream: true }, { ...options, signal: this.controller.signal });
+            const body = { ...params, stream: true };
+            let prepared = { body };
+            let responseBody = null;
+            let request = client.responses.create(body, { ...options, signal: this.controller.signal });
+            // Custom transports can return a plain promise without the prepared request metadata.
+            if (request instanceof APIPromise) {
+                request = request._thenUnwrap((events, props) => {
+                    prepared = props.options;
+                    responseBody = props.response.body;
+                    return events;
+                });
+            }
+            stream = await request;
+            try {
+                format = getTextFormat(prepared);
+            }
+            catch (error) {
+                // Validation precedes iteration, so close the open response here.
+                this.abort();
+                stream.controller.abort();
+                void cancelUnconsumedBody(responseBody);
+                throw error;
+            }
         }
         this._connected();
+        const json = isJSONStream(stream);
         for await (const event of stream) {
-            __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_addEvent).call(this, event, starting_after);
+            __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_addEvent).call(this, event, starting_after, json);
         }
-        if (stream.controller.signal?.aborted) {
-            throw this._userAbortError();
-        }
-        return __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_endRequest).call(this);
+        checkSSEAbort(stream.controller.signal, this.controller.signal, () => this._userAbortError());
+        return __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_endRequest).call(this, format);
     }
     async _fromReadableStream(readableStream, options) {
         this._listenForAbort(options?.signal);
         __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_beginRequest).call(this);
         this._connected();
         const stream = Stream.fromReadableStream(readableStream, this.controller);
+        const json = isJSONStream(stream);
         for await (const event of stream) {
-            __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_addEvent).call(this, event, null);
+            __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_addEvent).call(this, event, null, json);
         }
         if (stream.controller.signal?.aborted) {
             throw this._userAbortError();
@@ -54032,13 +56779,271 @@ class ResponseStream extends EventStream {
         return __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_endRequest).call(this);
     }
     /** Iterates over response events; stopping iteration early aborts the underlying request. */
-    [(_ResponseStream_params = new WeakMap(), _ResponseStream_currentResponseSnapshot = new WeakMap(), _ResponseStream_finalResponse = new WeakMap(), _ResponseStream_accumulatorContext = new WeakMap(), _ResponseStream_instances = new WeakSet(), _ResponseStream_beginRequest = function _ResponseStream_beginRequest() {
+    [(_ResponseStream_params = new WeakMap(), _ResponseStream_currentResponseSnapshot = new WeakMap(), _ResponseStream_finalResponse = new WeakMap(), _ResponseStream_accumulatorContext = new WeakMap(), _ResponseStream_outputPositions = new WeakMap(), _ResponseStream_wireByIdentity = new WeakMap(), _ResponseStream_interimOrderDirty = new WeakMap(), _ResponseStream_completedOutput = new WeakMap(), _ResponseStream_unfinishedOutput = new WeakMap(), _ResponseStream_instances = new WeakSet(), _ResponseStream_beginRequest = function _ResponseStream_beginRequest() {
         if (this.ended) {
             return;
         }
         __classPrivateFieldSet(this, _ResponseStream_currentResponseSnapshot, undefined);
         __classPrivateFieldSet(this, _ResponseStream_accumulatorContext, createResponseContext());
-    }, _ResponseStream_addEvent = function _ResponseStream_addEvent(event, starting_after) {
+        __classPrivateFieldGet(this, _ResponseStream_outputPositions, "f").clear();
+        __classPrivateFieldGet(this, _ResponseStream_wireByIdentity, "f").clear();
+        __classPrivateFieldSet(this, _ResponseStream_interimOrderDirty, false);
+        __classPrivateFieldGet(this, _ResponseStream_completedOutput, "f").clear();
+        __classPrivateFieldGet(this, _ResponseStream_unfinishedOutput, "f").clear();
+    }, _ResponseStream_flushOutputText = function _ResponseStream_flushOutputText() {
+        const context = __classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f");
+        if (context.deferOutputText && __classPrivateFieldGet(this, _ResponseStream_currentResponseSnapshot, "f")) {
+            context.deferOutputText = false;
+            // Even an empty delta makes the message content authoritative.
+            ensureCanonicalOutputText(context, __classPrivateFieldGet(this, _ResponseStream_currentResponseSnapshot, "f"));
+            context.outputTextDirty = false;
+        }
+    }, _ResponseStream_prepareEvent = function _ResponseStream_prepareEvent(event) {
+        const terminal = event.type === 'response.completed' ||
+            event.type === 'response.failed' ||
+            event.type === 'response.incomplete';
+        if (event.type === 'response.created' ||
+            event.type === 'response.queued' ||
+            event.type === 'response.in_progress' ||
+            terminal) {
+            if (terminal) {
+                __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_flushOutputText).call(this);
+            }
+            if (!hasOwn(event, 'response')) {
+                throw new OpenAIError('Lifecycle events require their own response field.');
+            }
+            const { response: wireResponse, ...fields } = event;
+            if (!isObj(wireResponse)) {
+                throw new OpenAIError('Lifecycle events require a response object.');
+            }
+            let response = structuredClone(wireResponse);
+            if (__classPrivateFieldGet(this, _ResponseStream_currentResponseSnapshot, "f") && response.id !== __classPrivateFieldGet(this, _ResponseStream_currentResponseSnapshot, "f").id) {
+                throw new OpenAIError('Lifecycle response identity changed.');
+            }
+            if (!hasOwn(response, 'output') || response.output == null) {
+                let output;
+                if (event.type === 'response.completed') {
+                    output = [...__classPrivateFieldGet(this, _ResponseStream_completedOutput, "f")]
+                        // oxlint-disable-next-line unicorn/no-array-sort -- Sort a fresh array; ES2020 declarations do not include toSorted.
+                        .sort(([left], [right]) => left - right)
+                        .map(([, item]) => structuredClone(item));
+                }
+                else if (event.type === 'response.failed' || event.type === 'response.incomplete') {
+                    output = [...__classPrivateFieldGet(this, _ResponseStream_outputPositions, "f").keys()]
+                        // oxlint-disable-next-line unicorn/no-array-sort -- Sort fresh wire indexes; retain partial and completed items.
+                        .sort((left, right) => left - right)
+                        .map((index) => structuredClone(__classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_outputAtWireIndex).call(this, index)));
+                }
+                else {
+                    output = [];
+                }
+                response = { ...response, output };
+                if (terminal) {
+                    addOutputText(response);
+                }
+            }
+            if (event.type === 'response.completed') {
+                __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_assertComplete).call(this, response);
+            }
+            return { ...fields, type: event.type, sequence_number: event.sequence_number, response };
+        }
+        return __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_prepareOutputEvent).call(this, event);
+    }, _ResponseStream_prepareOutputEvent = function _ResponseStream_prepareOutputEvent(event) {
+        if (!__classPrivateFieldGet(this, _ResponseStream_currentResponseSnapshot, "f") || !hasOwn(event, 'output_index') || !('output_index' in event)) {
+            return event;
+        }
+        const index = event.output_index;
+        if (!Number.isSafeInteger(index) || index < 0) {
+            throw new OpenAIError('Invalid response output index.');
+        }
+        let position;
+        if (event.type === 'response.output_item.added') {
+            if (event.item == null) {
+                return null;
+            }
+            if (__classPrivateFieldGet(this, _ResponseStream_completedOutput, "f").has(index) || __classPrivateFieldGet(this, _ResponseStream_unfinishedOutput, "f").has(index)) {
+                throw new OpenAIError(`Duplicate response output index ${index}.`);
+            }
+            position = __classPrivateFieldGet(this, _ResponseStream_currentResponseSnapshot, "f").output.length;
+        }
+        else {
+            const existing = __classPrivateFieldGet(this, _ResponseStream_outputPositions, "f").get(index);
+            if (existing === undefined) {
+                throw new OpenAIError(`missing output at index ${index}`);
+            }
+            position = existing;
+        }
+        return new Proxy(event, {
+            get(target, property) {
+                // oxlint-disable-next-line anti-slop/no-reflect-get -- Preserve the sanitized event fields and their receiver while translating only the dispatch index.
+                return property === 'output_index' ? position : Reflect.get(target, property, target);
+            },
+        });
+    }, _ResponseStream_outputAtWireIndex = function _ResponseStream_outputAtWireIndex(wireIndex) {
+        const position = __classPrivateFieldGet(this, _ResponseStream_outputPositions, "f").get(wireIndex);
+        return (__classPrivateFieldGet(this, _ResponseStream_completedOutput, "f").get(wireIndex) ??
+            (position === undefined ? undefined : __classPrivateFieldGet(this, _ResponseStream_currentResponseSnapshot, "f")?.output[position]));
+    }, _ResponseStream_assertComplete = function _ResponseStream_assertComplete(response) {
+        if (__classPrivateFieldGet(this, _ResponseStream_unfinishedOutput, "f").size === 0 && __classPrivateFieldGet(this, _ResponseStream_completedOutput, "f").size === 0) {
+            return;
+        }
+        const finalItems = new Map((response.output ?? []).map((item) => [outputIdentity(item), item]));
+        for (const item of __classPrivateFieldGet(this, _ResponseStream_completedOutput, "f").values()) {
+            const replacement = finalItems.get(outputIdentity(item));
+            if (replacement) {
+                validateResponseOutputItemIdentity(item, replacement, 'response.completed');
+            }
+        }
+        for (const [wireIndex, identity] of __classPrivateFieldGet(this, _ResponseStream_unfinishedOutput, "f")) {
+            const replacement = finalItems.get(identity);
+            if (!replacement) {
+                throw new OpenAIError('Cannot complete response with unfinished output items.');
+            }
+            const previous = __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_outputAtWireIndex).call(this, wireIndex);
+            if (!previous) {
+                throw new OpenAIError('Cannot complete response with a missing output identity.');
+            }
+            validateResponseOutputItemIdentity(previous, replacement, 'response.completed');
+        }
+    }, _ResponseStream_recordOutput = function _ResponseStream_recordOutput(event, response, position) {
+        if (event.type === 'response.completed') {
+            __classPrivateFieldSet(this, _ResponseStream_interimOrderDirty, false);
+            return;
+        }
+        if (response !== __classPrivateFieldGet(this, _ResponseStream_currentResponseSnapshot, "f")) {
+            const previous = new Map();
+            for (const [wireIndex, item] of __classPrivateFieldGet(this, _ResponseStream_completedOutput, "f")) {
+                previous.set(outputIdentity(item), wireIndex);
+            }
+            for (const [wireIndex, identity] of __classPrivateFieldGet(this, _ResponseStream_unfinishedOutput, "f")) {
+                previous.set(identity, wireIndex);
+            }
+            const positions = new Map();
+            __classPrivateFieldGet(this, _ResponseStream_wireByIdentity, "f").clear();
+            for (const [newPosition, item] of response.output.entries()) {
+                const identity = outputIdentity(item);
+                const oldWireIndex = previous.get(identity);
+                const wireIndex = oldWireIndex ?? newPosition;
+                const done = __classPrivateFieldGet(this, _ResponseStream_completedOutput, "f").get(wireIndex);
+                const unfinished = __classPrivateFieldGet(this, _ResponseStream_unfinishedOutput, "f").get(wireIndex);
+                if (positions.has(wireIndex) ||
+                    (done && outputIdentity(done) !== identity) ||
+                    (unfinished !== undefined && unfinished !== identity)) {
+                    throw new OpenAIError('Response snapshot has conflicting output positions.');
+                }
+                const previousItem = __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_outputAtWireIndex).call(this, wireIndex);
+                if (previousItem) {
+                    validateResponseOutputItemIdentity(previousItem, item, event.type);
+                }
+                positions.set(wireIndex, newPosition);
+                __classPrivateFieldGet(this, _ResponseStream_wireByIdentity, "f").set(identity, wireIndex);
+                if (done) {
+                    __classPrivateFieldGet(this, _ResponseStream_completedOutput, "f").set(wireIndex, structuredClone(item));
+                }
+                else {
+                    __classPrivateFieldGet(this, _ResponseStream_unfinishedOutput, "f").set(wireIndex, identity);
+                }
+            }
+            __classPrivateFieldSet(this, _ResponseStream_outputPositions, positions);
+            __classPrivateFieldSet(this, _ResponseStream_interimOrderDirty, !['response.failed', 'response.incomplete'].includes(event.type));
+            if (['response.created', 'response.queued', 'response.in_progress'].includes(event.type)) {
+                __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_reorderInterimOutput).call(this, response);
+            }
+            return;
+        }
+        if (position === undefined) {
+            return;
+        }
+        if (event.type === 'response.output_item.added' && event.item != null) {
+            __classPrivateFieldGet(this, _ResponseStream_outputPositions, "f").set(event.output_index, position);
+            const identity = outputIdentity(event.item);
+            __classPrivateFieldGet(this, _ResponseStream_unfinishedOutput, "f").set(event.output_index, identity);
+            __classPrivateFieldGet(this, _ResponseStream_wireByIdentity, "f").set(identity, event.output_index);
+            __classPrivateFieldSet(this, _ResponseStream_interimOrderDirty, true);
+        }
+        else if (event.type === 'response.output_item.done') {
+            const item = response.output[position];
+            if (!item) {
+                throw new OpenAIError(`missing output at index ${event.output_index}`);
+            }
+            __classPrivateFieldGet(this, _ResponseStream_completedOutput, "f").set(event.output_index, structuredClone(item));
+            __classPrivateFieldGet(this, _ResponseStream_unfinishedOutput, "f").delete(event.output_index);
+        }
+    }, _ResponseStream_reorderInterimOutput = function _ResponseStream_reorderInterimOutput(response) {
+        if (!__classPrivateFieldGet(this, _ResponseStream_interimOrderDirty, "f")) {
+            return;
+        }
+        const ordered = [...__classPrivateFieldGet(this, _ResponseStream_outputPositions, "f")];
+        // oxlint-disable-next-line unicorn/no-array-sort -- Sort the fresh map entries; the source supports ES2020.
+        ordered.sort(([left], [right]) => left - right);
+        if (ordered.some(([, oldPosition], newPosition) => oldPosition !== newPosition)) {
+            const previous = __classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f");
+            response.output = ordered.map(([, oldPosition]) => response.output[oldPosition]);
+            __classPrivateFieldSet(this, _ResponseStream_outputPositions, new Map(ordered.map(([wireIndex], newPosition) => [wireIndex, newPosition])));
+            __classPrivateFieldSet(this, _ResponseStream_accumulatorContext, createResponseContext());
+            if (previous.deferOutputText) {
+                // The old offsets are invalid, but the pending text still belongs to this snapshot.
+                __classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f").deferOutputText = true;
+                __classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f").outputTextDirty = previous.outputTextDirty ?? false;
+            }
+            else if (previous.canonicalSnapshot === response) {
+                ensureCanonicalOutputText(__classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f"), response);
+            }
+        }
+        __classPrivateFieldSet(this, _ResponseStream_interimOrderDirty, false);
+    }, _ResponseStream_updateInterimResponse = function _ResponseStream_updateInterimResponse(incoming, snapshot) {
+        if (!Array.isArray(incoming.output)) {
+            return false;
+        }
+        const suppliedText = hasOwn(incoming, 'output_text') ? incoming.output_text : undefined;
+        if (incoming.output.length !== 0) {
+            // The temporary response validates only the supplied items. Its derived
+            // output_text is not the aggregate for the retained full response.
+            const validated = cloneValidatedResponse(createResponseContext(), incoming);
+            const replacements = [];
+            for (const item of validated.output) {
+                const wire = __classPrivateFieldGet(this, _ResponseStream_wireByIdentity, "f").get(outputIdentity(item));
+                const position = wire === undefined ? undefined : __classPrivateFieldGet(this, _ResponseStream_outputPositions, "f").get(wire);
+                if (wire === undefined || position === undefined) {
+                    __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_flushOutputText).call(this);
+                    return false;
+                }
+                replacements.push({ wire, position, item });
+            }
+            // A deferred aggregate will be rebuilt from the updated items. Avoid
+            // scanning retained text or maintaining offsets that will be discarded.
+            const updateText = suppliedText == null && !__classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f").deferOutputText;
+            if (!updateText) {
+                __classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f").canonicalSnapshot = undefined;
+            }
+            for (const { wire, position, item } of replacements) {
+                replaceResponseOutputItem(__classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f"), snapshot, position, item, updateText);
+                if (__classPrivateFieldGet(this, _ResponseStream_completedOutput, "f").has(wire)) {
+                    __classPrivateFieldGet(this, _ResponseStream_completedOutput, "f").set(wire, structuredClone(item));
+                }
+            }
+            __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_reorderInterimOutput).call(this, snapshot);
+        }
+        const { output } = snapshot;
+        let outputText = suppliedText;
+        if (outputText == null) {
+            ensureCanonicalOutputText(__classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f"), snapshot);
+            outputText = snapshot.output_text;
+        }
+        else {
+            // Supplied text, including an empty string, supersedes pending deltas.
+            __classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f").deferOutputText = false;
+            __classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f").outputTextDirty = false;
+            __classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f").canonicalSnapshot = undefined;
+        }
+        for (const key of Object.keys(snapshot)) {
+            if (!hasOwn(incoming, key)) {
+                Reflect.deleteProperty(snapshot, key);
+            }
+        }
+        Object.defineProperties(snapshot, Object.getOwnPropertyDescriptors({ ...incoming, output, output_text: outputText }));
+        return true;
+    }, _ResponseStream_addEvent = function _ResponseStream_addEvent(event, starting_after, json) {
         if (this.ended) {
             return;
         }
@@ -54057,58 +57062,109 @@ class ResponseStream extends EventStream {
             throw new APIError(undefined, error, event.message, undefined);
         }
         let dispatchEvent = event;
+        let outputPosition;
         const response = accumulateResponseWithContext(event, __classPrivateFieldGet(this, _ResponseStream_currentResponseSnapshot, "f"), __classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f"), true, (sanitizedEvent) => {
             dispatchEvent = sanitizedEvent;
+            if (sanitizedEvent.type === 'response.output_text.delta') {
+                __classPrivateFieldGet(this, _ResponseStream_accumulatorContext, "f").deferOutputText = true;
+            }
+            const prepared = __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_prepareEvent).call(this, sanitizedEvent);
+            if (prepared) {
+                if (hasOwn(prepared, 'output_index') && 'output_index' in prepared) {
+                    outputPosition = prepared.output_index;
+                }
+                else if (hasOwn(prepared, 'response') && 'response' in prepared) {
+                    dispatchEvent = prepared;
+                    if ((prepared.type === 'response.created' ||
+                        prepared.type === 'response.queued' ||
+                        prepared.type === 'response.in_progress') &&
+                        __classPrivateFieldGet(this, _ResponseStream_currentResponseSnapshot, "f")) {
+                        if (__classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_updateInterimResponse).call(this, prepared.response, __classPrivateFieldGet(this, _ResponseStream_currentResponseSnapshot, "f"))) {
+                            return null;
+                        }
+                        const identities = new Set(prepared.response.output.map(outputIdentity));
+                        const retained = __classPrivateFieldGet(this, _ResponseStream_currentResponseSnapshot, "f").output.filter((item) => !identities.has(outputIdentity(item)));
+                        if (retained.length) {
+                            return {
+                                ...prepared,
+                                response: { ...prepared.response, output: [...prepared.response.output, ...retained] },
+                            };
+                        }
+                    }
+                }
+            }
+            return prepared;
         });
+        __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_recordOutput).call(this, dispatchEvent, response, outputPosition);
         __classPrivateFieldSet(this, _ResponseStream_currentResponseSnapshot, response);
-        maybeEmit('event', event);
-        switch (dispatchEvent.type) {
+        if (dispatchEvent.type === 'response.output_item.added' && dispatchEvent.item == null) {
+            return;
+        }
+        const wireSnapshot = { ...dispatchEvent };
+        // Custom streams can have non-enumerable fields, getters and uncloneable
+        // data. Preserve their snapshot and error behavior even without listeners.
+        if (!json) {
+            for (const key of Object.keys(nativeEventFields)) {
+                const descriptor = Object.getOwnPropertyDescriptor(dispatchEvent, key);
+                if (descriptor && !descriptor.enumerable) {
+                    Object.defineProperty(wireSnapshot, key, {
+                        // oxlint-disable-next-line anti-slop/no-reflect-get -- Read accepted non-enumerable fields from the sanitized Proxy, never the original transport.
+                        value: Reflect.get(dispatchEvent, key, dispatchEvent),
+                        enumerable: true,
+                    });
+                }
+            }
+        }
+        const observed = (name) => !json || this._emit !== emit || this._hasListeners(name);
+        const eventSnapshot = observed('event') ? structuredClone(wireSnapshot) : undefined;
+        if (eventSnapshot) {
+            maybeEmit('event', eventSnapshot);
+        }
+        switch (wireSnapshot.type) {
             case 'response.output_text.delta': {
-                const output = response.output[dispatchEvent.output_index];
+                const output = response.output[outputPosition ?? wireSnapshot.output_index];
                 if (!output) {
-                    throw new OpenAIError(`missing output at index ${dispatchEvent.output_index}`);
+                    throw new OpenAIError(`missing output at index ${wireSnapshot.output_index}`);
                 }
                 if (output.type === 'message') {
-                    const content = output.content[dispatchEvent.content_index];
+                    const content = output.content[wireSnapshot.content_index];
                     if (!content) {
-                        throw new OpenAIError(`missing content at index ${dispatchEvent.content_index}`);
+                        throw new OpenAIError(`missing content at index ${wireSnapshot.content_index}`);
                     }
                     if (content.type !== 'output_text') {
                         throw new OpenAIError(`expected content to be 'output_text', got ${content.type}`);
                     }
-                    maybeEmit('response.output_text.delta', {
-                        ...dispatchEvent,
-                        type: dispatchEvent.type,
-                        item_id: dispatchEvent.item_id,
-                        output_index: dispatchEvent.output_index,
-                        content_index: dispatchEvent.content_index,
-                        snapshot: content.text,
-                    });
+                    // A generic listener can register or remove a typed listener synchronously.
+                    if (observed(wireSnapshot.type)) {
+                        maybeEmit('response.output_text.delta', {
+                            ...structuredClone(wireSnapshot),
+                            snapshot: content.text,
+                        });
+                    }
                 }
                 break;
             }
             case 'response.function_call_arguments.delta': {
-                const output = response.output[dispatchEvent.output_index];
+                const output = response.output[outputPosition ?? wireSnapshot.output_index];
                 if (!output) {
-                    throw new OpenAIError(`missing output at index ${dispatchEvent.output_index}`);
+                    throw new OpenAIError(`missing output at index ${wireSnapshot.output_index}`);
                 }
-                if (output.type === 'function_call') {
+                if (output.type === 'function_call' && observed(wireSnapshot.type)) {
                     maybeEmit('response.function_call_arguments.delta', {
-                        ...dispatchEvent,
-                        type: dispatchEvent.type,
-                        item_id: dispatchEvent.item_id,
-                        output_index: dispatchEvent.output_index,
+                        ...structuredClone(wireSnapshot),
                         snapshot: output.arguments,
                     });
                 }
                 break;
             }
             default: {
-                maybeEmit(dispatchEvent.type, event);
+                if (eventSnapshot || observed(wireSnapshot.type)) {
+                    maybeEmit(wireSnapshot.type, eventSnapshot ?? structuredClone(wireSnapshot));
+                }
                 break;
             }
         }
-    }, _ResponseStream_endRequest = function _ResponseStream_endRequest() {
+    }, _ResponseStream_endRequest = function _ResponseStream_endRequest(format) {
         if (this.ended) {
             throw new OpenAIError(`stream has ended, this shouldn't happen`);
         }
@@ -54116,9 +57172,16 @@ class ResponseStream extends EventStream {
         if (!snapshot) {
             throw new OpenAIError(`request ended without sending any events`);
         }
+        __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_flushOutputText).call(this);
+        __classPrivateFieldGet(this, _ResponseStream_instances, "m", _ResponseStream_reorderInterimOutput).call(this, snapshot);
         __classPrivateFieldSet(this, _ResponseStream_currentResponseSnapshot, undefined);
         __classPrivateFieldSet(this, _ResponseStream_accumulatorContext, createResponseContext());
-        const parsedResponse = finalizeResponse(snapshot, __classPrivateFieldGet(this, _ResponseStream_params, "f"));
+        __classPrivateFieldGet(this, _ResponseStream_outputPositions, "f").clear();
+        __classPrivateFieldGet(this, _ResponseStream_wireByIdentity, "f").clear();
+        __classPrivateFieldSet(this, _ResponseStream_interimOrderDirty, false);
+        __classPrivateFieldGet(this, _ResponseStream_completedOutput, "f").clear();
+        __classPrivateFieldGet(this, _ResponseStream_unfinishedOutput, "f").clear();
+        const parsedResponse = finalizeResponse(snapshot, __classPrivateFieldGet(this, _ResponseStream_params, "f"), format);
         __classPrivateFieldSet(this, _ResponseStream_finalResponse, parsedResponse);
         return parsedResponse;
     }, Symbol.asyncIterator)]() {
@@ -54143,150 +57206,32 @@ class ResponseStream extends EventStream {
         return response;
     }
 }
-function finalizeResponse(snapshot, params) {
-    return maybeParseResponse(snapshot, params);
+async function cancelUnconsumedBody(body) {
+    try {
+        await CancelReadableStream(body);
+    }
+    catch {
+        // The fetch abort may already have closed the response body.
+    }
+}
+function outputIdentity(item) {
+    return JSON.stringify([
+        item.type,
+        !hasRoutedOutputCallIdentity(item) && hasOwn(item, 'id') ? item.id : null,
+        hasOwn(item, 'call_id') && 'call_id' in item ? item.call_id : null,
+    ]);
+}
+function finalizeResponse(snapshot, params, format) {
+    return maybeParseResponse(snapshot, params, format);
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$7 = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$7(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$7.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$7.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
+function withBodyFinalization$3(options, finalization) {
+    return { ...options, __metadata: { ...options.__metadata, ...finalization } };
 }
-class InputItems extends APIResource {
-    list(responseID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$7(query, ['after', 'include', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
-            query = {};
-        }
-        query = query;
-        return this._client.getAPIList(path `/responses/${responseID}/input_items`, (CursorPage), { query, ...options, __security: { bearerAuth: true } });
-    }
-}
-
-// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-class InputTokens extends APIResource {
-    /**
-     * Returns input token counts of the request.
-     *
-     * Returns an object with `object` set to `response.input_tokens` and an
-     * `input_tokens` count.
-     *
-     * @example
-     * ```ts
-     * const response = await client.responses.inputTokens.count();
-     * ```
-     */
-    count(body = {}, options) {
-        return this._client.post('/responses/input_tokens', {
-            body,
-            ...options,
-            __security: { bearerAuth: true },
-        });
-    }
-}
-
-// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$6 = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$6(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$6.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$6.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
+/**
+ * Create and manage model responses.
+ */
 class Responses extends APIResource {
     constructor() {
         super(...arguments);
@@ -54294,12 +57239,7 @@ class Responses extends APIResource {
         this.inputTokens = new InputTokens(this._client);
     }
     create(body, options) {
-        return this._client.post('/responses', {
-            body,
-            ...options,
-            stream: body.stream ?? false,
-            __security: { bearerAuth: true },
-        })._thenUnwrap((rsp) => {
+        return this._client.post('/responses', Promise.resolve(options).then((options) => withBodyFinalization$3({ body, ...options, stream: body.stream ?? false, __security: { bearerAuth: true } }, { streamFromBody: true })))._thenUnwrap((rsp) => {
             if ('object' in rsp && rsp.object === 'response') {
                 addOutputText(rsp);
             }
@@ -54307,18 +57247,18 @@ class Responses extends APIResource {
         });
     }
     retrieve(responseID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$6(query, ['include', 'include_obfuscation', 'starting_after', 'stream'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['include', 'include_obfuscation', 'starting_after', 'stream'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.get(path `/responses/${responseID}`, {
+        return this._client.get(path `/responses/${responseID}`, Promise.resolve(options).then((options) => ({
             query,
             ...options,
             stream: query?.stream ?? false,
             __security: { bearerAuth: true },
-        })._thenUnwrap((rsp) => {
+        })))._thenUnwrap((rsp) => {
             if ('object' in rsp && rsp.object === 'response') {
                 addOutputText(rsp);
             }
@@ -54336,22 +57276,11 @@ class Responses extends APIResource {
      * ```
      */
     delete(responseID, options) {
-        return this._client.delete(path `/responses/${responseID}`, {
+        return this._client.delete(path `/responses/${responseID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ Accept: '*/*' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
-    }
-    parse(body, options) {
-        return this._client.responses
-            .create(body, options)
-            ._thenUnwrap((response) => parseResponse(response, body));
-    }
-    /**
-     * Creates a model response stream
-     */
-    stream(body, options) {
-        return ResponseStream.createResponse(this._client, body, options);
+        })));
     }
     /**
      * Cancels a model response with the given ID. Only responses created with the
@@ -54366,10 +57295,10 @@ class Responses extends APIResource {
      * ```
      */
     cancel(responseID, options) {
-        return this._client.post(path `/responses/${responseID}/cancel`, {
+        return this._client.post(path `/responses/${responseID}/cancel`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Compact a conversation. Returns a compacted response object.
@@ -54382,12 +57311,27 @@ class Responses extends APIResource {
      * @example
      * ```ts
      * const compactedResponse = await client.responses.compact({
-     *   model: 'gpt-6-astra',
+     *   model: 'gpt-6.2-sol',
      * });
      * ```
      */
     compact(body, options) {
-        return this._client.post('/responses/compact', { body, ...options, __security: { bearerAuth: true } });
+        return this._client.post('/responses/compact', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { bearerAuth: true },
+        })));
+    }
+    /** Parses completed text using the last format update or the local `parseAs` option. */
+    parse(body, options) {
+        const { getTextFormat, requestOptions } = resolveResponseParseOptions(body, options);
+        return this._client.responses
+            .create(body, requestOptions)
+            ._thenUnwrap((response, { options: prepared }) => parseResponse(response, body, getTextFormat(prepared)));
+    }
+    /** Creates a response stream with the same local parsing options as `parse()`. */
+    stream(body, options) {
+        return ResponseStream.createResponse(this._client, body, options);
     }
 }
 Responses.InputItems = InputItems;
@@ -54399,7 +57343,10 @@ class Alerts extends APIResource {
      * Get a safety alert belonging to the authenticated API project.
      */
     retrieve(id, options) {
-        return this._client.get(path `/safety/alerts/${id}`, { ...options, __security: { bearerAuth: true } });
+        return this._client.get(path `/safety/alerts/${id}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 
@@ -54409,7 +57356,10 @@ class Cases extends APIResource {
      * Get a safety case by ID.
      */
     retrieve(id, options) {
-        return this._client.get(path `/safety/cases/${id}`, { ...options, __security: { bearerAuth: true } });
+        return this._client.get(path `/safety/cases/${id}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 
@@ -54417,12 +57367,12 @@ class Cases extends APIResource {
 class Safety extends APIResource {
     constructor() {
         super(...arguments);
-        this.alerts = new Alerts(this._client);
         this.cases = new Cases(this._client);
+        this.alerts = new Alerts(this._client);
     }
 }
-Safety.Alerts = Alerts;
 Safety.Cases = Cases;
+Safety.Alerts = Alerts;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 let Content$1 = class Content extends APIResource {
@@ -54430,12 +57380,12 @@ let Content$1 = class Content extends APIResource {
      * Download a skill zip bundle by its ID.
      */
     retrieve(skillID, options) {
-        return this._client.get(path `/skills/${skillID}/content`, {
+        return this._client.get(path `/skills/${skillID}/content`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ Accept: 'application/binary' }, options?.headers]),
             __security: { bearerAuth: true },
             __binaryResponse: true,
-        });
+        })));
     }
 };
 
@@ -54446,67 +57396,18 @@ class Content extends APIResource {
      */
     retrieve(version, params, options) {
         const { skill_id } = params;
-        return this._client.get(path `/skills/${skill_id}/versions/${version}/content`, {
+        return this._client.get(path `/skills/${skill_id}/versions/${version}/content`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ Accept: 'application/binary' }, options?.headers]),
             __security: { bearerAuth: true },
             __binaryResponse: true,
-        });
+        })));
     }
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$5 = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$5(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$5.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$5.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
+function withBodyFinalization$2(options, finalization) {
+    return { ...options, __metadata: { ...options.__metadata, ...finalization } };
 }
 class Versions extends APIResource {
     constructor() {
@@ -54517,98 +57418,47 @@ class Versions extends APIResource {
      * Create a new immutable skill version.
      */
     create(skillID, body = {}, options) {
-        return this._client.post(path `/skills/${skillID}/versions`, maybeMultipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client, {
-            stripFilenames: false,
-        }));
+        return this._client.post(path `/skills/${skillID}/versions`, maybeMultipartFormRequestOptions(withBodyFinalization$2({ body, ...options, __security: { bearerAuth: true } }, { finalizeMultipart: true }), this._client, { stripFilenames: false }));
     }
     /**
      * Get a specific skill version.
      */
     retrieve(version, params, options) {
         const { skill_id } = params;
-        return this._client.get(path `/skills/${skill_id}/versions/${version}`, {
+        return this._client.get(path `/skills/${skill_id}/versions/${version}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     list(skillID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$5(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList(path `/skills/${skillID}/versions`, (CursorPage), {
+        return this._client.getAPIList(path `/skills/${skillID}/versions`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Delete a skill version.
      */
     delete(version, params, options) {
         const { skill_id } = params;
-        return this._client.delete(path `/skills/${skill_id}/versions/${version}`, {
+        return this._client.delete(path `/skills/${skill_id}/versions/${version}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
 }
 Versions.Content = Content;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$4 = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$4(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$4.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$4.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
+function withBodyFinalization$1(options, finalization) {
+    return { ...options, __metadata: { ...options.__metadata, ...finalization } };
 }
 class Skills extends APIResource {
     constructor() {
@@ -54620,44 +57470,48 @@ class Skills extends APIResource {
      * Create a new skill.
      */
     create(body = {}, options) {
-        return this._client.post('/skills', maybeMultipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client, {
-            stripFilenames: false,
-        }));
+        return this._client.post('/skills', maybeMultipartFormRequestOptions(withBodyFinalization$1({ body, ...options, __security: { bearerAuth: true } }, { finalizeMultipart: true }), this._client, { stripFilenames: false }));
     }
     /**
      * Get a skill by its ID.
      */
     retrieve(skillID, options) {
-        return this._client.get(path `/skills/${skillID}`, { ...options, __security: { bearerAuth: true } });
+        return this._client.get(path `/skills/${skillID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Update the default version pointer for a skill.
      */
     update(skillID, body, options) {
-        return this._client.post(path `/skills/${skillID}`, {
+        return this._client.post(path `/skills/${skillID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$4(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/skills', (CursorPage), {
+        return this._client.getAPIList('/skills', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Delete a skill by its ID.
      */
     delete(skillID, options) {
-        return this._client.delete(path `/skills/${skillID}`, { ...options, __security: { bearerAuth: true } });
+        return this._client.delete(path `/skills/${skillID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 Skills.Content = Content$1;
@@ -54683,7 +57537,7 @@ class Parts extends APIResource {
      * [complete the Upload](https://developers.openai.com/api/reference/resources/uploads/methods/complete).
      */
     create(uploadID, body, options) {
-        return this._client.post(path `/uploads/${uploadID}/parts`, multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client));
+        return this._client.post(path `/uploads/${uploadID}/parts`, Promise.resolve(options).then((options) => multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
     }
 }
 
@@ -54720,7 +57574,11 @@ class Uploads extends APIResource {
      * Returns the Upload object with status `pending`.
      */
     create(body, options) {
-        return this._client.post('/uploads', { body, ...options, __security: { bearerAuth: true } });
+        return this._client.post('/uploads', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Cancels the Upload. No Parts may be added after an Upload is cancelled.
@@ -54728,10 +57586,10 @@ class Uploads extends APIResource {
      * Returns the Upload object with status `cancelled`.
      */
     cancel(uploadID, options) {
-        return this._client.post(path `/uploads/${uploadID}/cancel`, {
+        return this._client.post(path `/uploads/${uploadID}/cancel`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Completes the
@@ -54751,11 +57609,11 @@ class Uploads extends APIResource {
      * object.
      */
     complete(uploadID, body, options) {
-        return this._client.post(path `/uploads/${uploadID}/complete`, {
+        return this._client.post(path `/uploads/${uploadID}/complete`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
 }
 Uploads.Parts = Parts;
@@ -54847,23 +57705,23 @@ class FileBatches extends APIResource {
      * Create a vector store file batch.
      */
     create(vectorStoreID, body, options) {
-        return this._client.post(path `/vector_stores/${vectorStoreID}/file_batches`, {
+        return this._client.post(path `/vector_stores/${vectorStoreID}/file_batches`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Retrieves a vector store file batch.
      */
     retrieve(batchID, params, options) {
         const { vector_store_id } = params;
-        return this._client.get(path `/vector_stores/${vector_store_id}/file_batches/${batchID}`, {
+        return this._client.get(path `/vector_stores/${vector_store_id}/file_batches/${batchID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Cancel a vector store file batch. This attempts to cancel the processing of
@@ -54871,30 +57729,30 @@ class FileBatches extends APIResource {
      */
     cancel(batchID, params, options) {
         const { vector_store_id } = params;
-        return this._client.post(path `/vector_stores/${vector_store_id}/file_batches/${batchID}/cancel`, {
+        return this._client.post(path `/vector_stores/${vector_store_id}/file_batches/${batchID}/cancel`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Create a vector store batch and poll until all files have been processed.
      */
     async createAndPoll(vectorStoreId, body, options) {
-        const batch = await this.create(vectorStoreId, body, options);
-        return await this.poll(vectorStoreId, batch.id, options);
+        const created = await this.create(vectorStoreId, body, options);
+        return await this.poll(vectorStoreId, created.id, options);
     }
     /**
      * Returns a list of vector store files in a batch.
      */
     listFiles(batchID, params, options) {
         const { vector_store_id, ...query } = params;
-        return this._client.getAPIList(path `/vector_stores/${vector_store_id}/file_batches/${batchID}/files`, (CursorPage), {
+        return this._client.getAPIList(path `/vector_stores/${vector_store_id}/file_batches/${batchID}/files`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Wait for the given file batch to be processed.
@@ -54916,58 +57774,6 @@ class FileBatches extends APIResource {
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$3 = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$3(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$3.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$3.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 class Files extends APIResource {
     /**
      * Create a vector store file by attaching a
@@ -54975,49 +57781,49 @@ class Files extends APIResource {
      * [vector store](https://developers.openai.com/api/reference/resources/vector_stores).
      */
     create(vectorStoreID, body, options) {
-        return this._client.post(path `/vector_stores/${vectorStoreID}/files`, {
+        return this._client.post(path `/vector_stores/${vectorStoreID}/files`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Retrieves a vector store file.
      */
     retrieve(fileID, params, options) {
         const { vector_store_id } = params;
-        return this._client.get(path `/vector_stores/${vector_store_id}/files/${fileID}`, {
+        return this._client.get(path `/vector_stores/${vector_store_id}/files/${fileID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Update attributes on a vector store file.
      */
     update(fileID, params, options) {
         const { vector_store_id, ...body } = params;
-        return this._client.post(path `/vector_stores/${vector_store_id}/files/${fileID}`, {
+        return this._client.post(path `/vector_stores/${vector_store_id}/files/${fileID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     list(vectorStoreID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$3(query, ['after', 'before', 'filter', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'before', 'filter', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList(path `/vector_stores/${vectorStoreID}/files`, (CursorPage), {
+        return this._client.getAPIList(path `/vector_stores/${vectorStoreID}/files`, (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Delete a vector store file. This will remove the file from the vector store but
@@ -55027,18 +57833,18 @@ class Files extends APIResource {
      */
     delete(fileID, params, options) {
         const { vector_store_id } = params;
-        return this._client.delete(path `/vector_stores/${vector_store_id}/files/${fileID}`, {
+        return this._client.delete(path `/vector_stores/${vector_store_id}/files/${fileID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Attach a file to the given vector store and wait for it to be processed.
      */
     async createAndPoll(vectorStoreId, body, options) {
-        const file = await this.create(vectorStoreId, body, options);
-        return await this.poll(vectorStoreId, file.id, options);
+        const created = await this.create(vectorStoreId, body, options);
+        return await this.poll(vectorStoreId, created.id, options);
     }
     /**
      * Wait for the vector store file to finish processing.
@@ -55071,67 +57877,15 @@ class Files extends APIResource {
      */
     content(fileID, params, options) {
         const { vector_store_id } = params;
-        return this._client.getAPIList(path `/vector_stores/${vector_store_id}/files/${fileID}/content`, (Page), {
+        return this._client.getAPIList(path `/vector_stores/${vector_store_id}/files/${fileID}/content`, (Page), Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$2 = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$2(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$2.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$2.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 class VectorStores extends APIResource {
     constructor() {
         super(...arguments);
@@ -55142,127 +57896,78 @@ class VectorStores extends APIResource {
      * Create a vector store.
      */
     create(body, options) {
-        return this._client.post('/vector_stores', {
+        return this._client.post('/vector_stores', Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Retrieves a vector store.
      */
     retrieve(vectorStoreID, options) {
-        return this._client.get(path `/vector_stores/${vectorStoreID}`, {
+        return this._client.get(path `/vector_stores/${vectorStoreID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Modifies a vector store.
      */
     update(vectorStoreID, body, options) {
-        return this._client.post(path `/vector_stores/${vectorStoreID}`, {
+        return this._client.post(path `/vector_stores/${vectorStoreID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$2(query, ['after', 'before', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'before', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/vector_stores', (CursorPage), {
+        return this._client.getAPIList('/vector_stores', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Delete a vector store.
      */
     delete(vectorStoreID, options) {
-        return this._client.delete(path `/vector_stores/${vectorStoreID}`, {
+        return this._client.delete(path `/vector_stores/${vectorStoreID}`, Promise.resolve(options).then((options) => ({
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Search a vector store for relevant chunks based on a query and file attributes
      * filter.
      */
     search(vectorStoreID, body, options) {
-        return this._client.getAPIList(path `/vector_stores/${vectorStoreID}/search`, (Page), {
+        return this._client.getAPIList(path `/vector_stores/${vectorStoreID}/search`, (Page), Promise.resolve(options).then((options) => ({
             body,
             method: 'post',
             ...options,
             headers: buildHeaders([{ 'OpenAI-Beta': 'assistants=v2' }, options?.headers]),
             __security: { bearerAuth: true },
-        });
+        })));
     }
 }
 VectorStores.Files = Files;
 VectorStores.FileBatches = FileBatches;
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys$1 = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery$1(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys$1.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys$1.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
+function withBodyFinalization(options, finalization) {
+    return { ...options, __metadata: { ...options.__metadata, ...finalization } };
 }
 /**
  * @deprecated The Sora API is scheduled to permanently shut down on September 24, 2026.
@@ -55274,7 +57979,7 @@ class Videos extends APIResource {
      * @deprecated The Sora API is scheduled to permanently shut down on September 24, 2026.
      */
     create(body, options) {
-        return this._client.post('/videos', multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client));
+        return this._client.post('/videos', Promise.resolve(options).then((options) => multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
     }
     /**
      * Fetch the latest metadata for a generated video.
@@ -55282,20 +57987,23 @@ class Videos extends APIResource {
      * @deprecated The Sora API is scheduled to permanently shut down on September 24, 2026.
      */
     retrieve(videoID, options) {
-        return this._client.get(path `/videos/${videoID}`, { ...options, __security: { bearerAuth: true } });
+        return this._client.get(path `/videos/${videoID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$1(query, ['after', 'limit', 'order'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit', 'order'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/videos', (ConversationCursorPage), {
+        return this._client.getAPIList('/videos', (ConversationCursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Permanently delete a completed or failed video and its stored assets.
@@ -55303,7 +58011,10 @@ class Videos extends APIResource {
      * @deprecated The Sora API is scheduled to permanently shut down on September 24, 2026.
      */
     delete(videoID, options) {
-        return this._client.delete(path `/videos/${videoID}`, { ...options, __security: { bearerAuth: true } });
+        return this._client.delete(path `/videos/${videoID}`, Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Create a character from an uploaded video.
@@ -55311,22 +58022,22 @@ class Videos extends APIResource {
      * @deprecated The Sora API is scheduled to permanently shut down on September 24, 2026.
      */
     createCharacter(body, options) {
-        return this._client.post('/videos/characters', multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client));
+        return this._client.post('/videos/characters', Promise.resolve(options).then((options) => multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
     }
     downloadContent(videoID, query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery$1(query, ['variant'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['variant'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.get(path `/videos/${videoID}/content`, {
+        return this._client.get(path `/videos/${videoID}/content`, Promise.resolve(options).then((options) => ({
             query,
             ...options,
             headers: buildHeaders([{ Accept: 'application/binary' }, options?.headers]),
             __security: { bearerAuth: true },
             __binaryResponse: true,
-        });
+        })));
     }
     /**
      * Create a new video generation job by editing a source video or existing
@@ -55335,7 +58046,7 @@ class Videos extends APIResource {
      * @deprecated The Sora API is scheduled to permanently shut down on September 24, 2026.
      */
     edit(body, options) {
-        return this._client.post('/videos/edits', multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client));
+        return this._client.post('/videos/edits', Promise.resolve(options).then((options) => multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
     }
     /**
      * Create an extension of a completed video.
@@ -55343,7 +58054,7 @@ class Videos extends APIResource {
      * @deprecated The Sora API is scheduled to permanently shut down on September 24, 2026.
      */
     extend(body, options) {
-        return this._client.post('/videos/extensions', multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client));
+        return this._client.post('/videos/extensions', Promise.resolve(options).then((options) => multipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client)));
     }
     /**
      * Fetch a character.
@@ -55351,10 +58062,10 @@ class Videos extends APIResource {
      * @deprecated The Sora API is scheduled to permanently shut down on September 24, 2026.
      */
     getCharacter(characterID, options) {
-        return this._client.get(path `/videos/characters/${characterID}`, {
+        return this._client.get(path `/videos/characters/${characterID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Create a remix of a completed video using a refreshed prompt.
@@ -55362,7 +58073,26 @@ class Videos extends APIResource {
      * @deprecated The Sora API is scheduled to permanently shut down on September 24, 2026.
      */
     remix(videoID, body, options) {
-        return this._client.post(path `/videos/${videoID}/remix`, maybeMultipartFormRequestOptions({ body, ...options, __security: { bearerAuth: true } }, this._client));
+        return this._client.post(path `/videos/${videoID}/remix`, Promise.resolve(options).then((options) => maybeMultipartFormRequestOptions(withBodyFinalization({ body, ...options, __security: { bearerAuth: true } }, { finalizeMultipart: true }), this._client)));
+    }
+}
+
+// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
+class EventTypes extends APIResource {
+    /**
+     * Returns webhook event types visible to the authenticated project.
+     *
+     * @example
+     * ```ts
+     * const webhookEventTypeList =
+     *   await client.webhooks.eventTypes.list();
+     * ```
+     */
+    list(options) {
+        return this._client.get('/webhook_event_types', Promise.resolve(options).then((options) => ({
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
 }
 
@@ -55485,75 +58215,7 @@ async function verifyWebhookSignature(payload, signatureHeader, timestamp, webho
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-class EventTypes extends APIResource {
-    /**
-     * Returns webhook event types visible to the authenticated project.
-     *
-     * @example
-     * ```ts
-     * const webhookEventTypeList =
-     *   await client.webhooks.eventTypes.list();
-     * ```
-     */
-    list(options) {
-        return this._client.get('/webhook_event_types', { ...options, __security: { bearerAuth: true } });
-    }
-}
-
-// File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
 var _Webhooks_instances, _Webhooks_validateSecret, _Webhooks_getRequiredHeader;
-// Recognizable options across SDK runtime versions. Keep this independent of
-// private RequestOptions fields so older handwritten runtimes still compile.
-const normalizeRequestOptionsForQueryKeys = new Set([
-    'method',
-    'path',
-    'query',
-    'body',
-    'headers',
-    'maxRetries',
-    'stream',
-    'timeout',
-    'httpAgent',
-    'fetchOptions',
-    'signal',
-    'idempotencyKey',
-    'defaultBaseURL',
-    '__metadata',
-    '__binaryRequest',
-    '__binaryResponse',
-    '__streamClass',
-    '__security',
-    '__synthesizeEventData',
-]);
-function normalizeRequestOptionsForQuery(value, queryKeys, options) {
-    if (typeof value !== 'object' || value === null)
-        return undefined;
-    // Optional never fields can still be explicitly undefined unless consumers
-    // enable exactOptionalPropertyTypes. Snapshot data without invoking getters.
-    const entries = Object.entries(Object.getOwnPropertyDescriptors(value)).filter(([, descriptor]) => descriptor.enumerable && (!('value' in descriptor) || descriptor.value !== undefined));
-    const keys = entries.map(([key]) => key);
-    const requestOnly = keys.some((key) => normalizeRequestOptionsForQueryKeys.has(key) && !queryKeys.includes(key));
-    if (!requestOnly)
-        return undefined;
-    // Declared query fields, including stream, must use the query argument.
-    // Mixing them with request-only options is ambiguous and could change the return type.
-    if (options !== undefined ||
-        keys.some((key) => !normalizeRequestOptionsForQueryKeys.has(key) || queryKeys.includes(key))) {
-        throw new TypeError('Query parameters and request options must be passed as separate arguments.');
-    }
-    // The query position must not gain authority to change the request destination
-    // or transport. Those overrides require the explicit request options argument.
-    if (keys.some((key) => !['headers', 'maxRetries', 'timeout', 'signal', 'idempotencyKey', 'query'].includes(key))) {
-        throw new TypeError('Pass transport overrides in the explicit request options argument.');
-    }
-    // Copy only the validated fields. Spreading value would reintroduce undefined
-    // transport overrides, and deleting them would mutate the caller's object.
-    return Object.fromEntries(entries.map(([key, descriptor]) => {
-        if ('value' in descriptor)
-            return [key, descriptor.value];
-        return [key, descriptor.get ? Reflect.apply(descriptor.get, value, []) : undefined];
-    }));
-}
 class Webhooks extends APIResource {
     constructor() {
         super(...arguments);
@@ -55567,14 +58229,18 @@ class Webhooks extends APIResource {
      * ```ts
      * const webhookEndpointWithSecret =
      *   await client.webhooks.create({
-     *     event_types: ['batch.completed'],
+     *     event_types: ['health.alert.triggered'],
      *     name: 'x',
      *     url: 'https://',
      *   });
      * ```
      */
     create(body, options) {
-        return this._client.post('/webhook_endpoints', { body, ...options, __security: { bearerAuth: true } });
+        return this._client.post('/webhook_endpoints', Promise.resolve(options).then((options) => ({
+            body,
+            ...options,
+            __security: { bearerAuth: true },
+        })));
     }
     /**
      * Retrieves a webhook endpoint for the authenticated project.
@@ -55587,10 +58253,10 @@ class Webhooks extends APIResource {
      * ```
      */
     retrieve(webhookEndpointID, options) {
-        return this._client.get(path `/webhook_endpoints/${webhookEndpointID}`, {
+        return this._client.get(path `/webhook_endpoints/${webhookEndpointID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Updates a webhook endpoint for the authenticated project.
@@ -55601,24 +58267,24 @@ class Webhooks extends APIResource {
      * ```
      */
     update(webhookEndpointID, body = {}, options) {
-        return this._client.post(path `/webhook_endpoints/${webhookEndpointID}`, {
+        return this._client.post(path `/webhook_endpoints/${webhookEndpointID}`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     list(query = {}, options) {
-        const normalizeRequestOptionsForQueryOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
-        if (normalizeRequestOptionsForQueryOptions !== undefined) {
-            options = normalizeRequestOptionsForQueryOptions;
+        const normalizedOptions = normalizeRequestOptionsForQuery(query, ['after', 'limit'], options);
+        if (normalizedOptions !== undefined) {
+            options = normalizedOptions;
             query = {};
         }
         query = query;
-        return this._client.getAPIList('/webhook_endpoints', (CursorPage), {
+        return this._client.getAPIList('/webhook_endpoints', (CursorPage), Promise.resolve(options).then((options) => ({
             query,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Deletes a webhook endpoint for the authenticated project.
@@ -55631,10 +58297,10 @@ class Webhooks extends APIResource {
      * ```
      */
     delete(webhookEndpointID, options) {
-        return this._client.delete(path `/webhook_endpoints/${webhookEndpointID}`, {
+        return this._client.delete(path `/webhook_endpoints/${webhookEndpointID}`, Promise.resolve(options).then((options) => ({
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Rotates the signing secret for a webhook endpoint in the authenticated project.
@@ -55646,11 +58312,11 @@ class Webhooks extends APIResource {
      * ```
      */
     rotateSecret(webhookEndpointID, body = {}, options) {
-        return this._client.post(path `/webhook_endpoints/${webhookEndpointID}/rotate_secret`, {
+        return this._client.post(path `/webhook_endpoints/${webhookEndpointID}/rotate_secret`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Sends a sample event to a webhook endpoint for the authenticated project.
@@ -55659,16 +58325,16 @@ class Webhooks extends APIResource {
      * ```ts
      * const webhookEndpointTestResult =
      *   await client.webhooks.test('whe_123', {
-     *     event_type: 'batch.completed',
+     *     event_type: 'health.alert.triggered',
      *   });
      * ```
      */
     test(webhookEndpointID, body, options) {
-        return this._client.post(path `/webhook_endpoints/${webhookEndpointID}/test`, {
+        return this._client.post(path `/webhook_endpoints/${webhookEndpointID}/test`, Promise.resolve(options).then((options) => ({
             body,
             ...options,
             __security: { bearerAuth: true },
-        });
+        })));
     }
     /**
      * Validates that the given payload was sent by OpenAI and parses the payload.
@@ -55720,7 +58386,50 @@ _Webhooks_instances = new WeakSet(), _Webhooks_validateSecret = function _Webhoo
 };
 Webhooks.EventTypes = EventTypes;
 
-/** Selects a captured credential without treating an explicit null as absent. @internal */
+/** Identifies legacy Bedrock clients without importing the client class into WebSocket modules. */
+const brand_privateBedrockClient = Symbol.for('openai.privateBedrockClient');
+/** Rejects non-HTTP field bytes without retaining or exposing a bearer credential. */
+function assertValidBedrockBearerCredential(credential) {
+    if (/^[\t ]|[\t ]$/.test(credential)) {
+        throw new TypeError('Bedrock bearer credential contains an invalid HTTP header value.');
+    }
+    for (const character of credential) {
+        const value = character.codePointAt(0) ?? 0;
+        if ((value < 0x20 && value !== 0x09) || value === 0x7f || value > 0xff) {
+            throw new TypeError('Bedrock bearer credential contains an invalid HTTP header value.');
+        }
+    }
+}
+
+/** Merge transport authentication before explicit caller overrides and header removals. */
+function mergeWebSocketAuthHeaders(options, authHeaders, removedHeaders) {
+    const headers = new Map(Object.entries(authHeaders).map(([name, value]) => [name.toLowerCase(), value]));
+    for (const name of removedHeaders) {
+        headers.delete(name);
+    }
+    for (const [name, value] of Object.entries(options.headers ?? {})) {
+        headers.set(name, value);
+    }
+    return { ...options, headers: Object.fromEntries(headers) };
+}
+/** Removal sink for one synchronous header-hook call, including legacy one-argument overrides. */
+const webSocketHeaderRemovals = new WeakMap();
+
+// Only the key crosses module formats: the context belongs to each participating client.
+const realtimeCacheContext = Symbol.for('openai.realtimeAPIKeyCacheContext');
+let cacheContext;
+/** Reserves a deferred commit when the base hook is entered for this invocation. @internal */
+function getDeferredRealtimeAPIKeyCache(client) {
+    const deferred = client[realtimeCacheContext]?.getStore();
+    return deferred?.client === client ? deferred : undefined;
+}
+/** Applies the Bedrock getter's validation when a captured credential does not enter the cache. @internal */
+function validateCapturedAPIKey(client, credential) {
+    if (credential !== null && brand_privateBedrockClient in client) {
+        assertValidBedrockBearerCredential(credential);
+    }
+    return credential;
+}
 /**
  * Captures the key belonging to this request or factory invocation while retaining the
  * existing boolean credential-hook contract. Legacy overrides that do not
@@ -55728,14 +58437,40 @@ Webhooks.EventTypes = EventTypes;
  * synchronizing concurrent credential updates.
  * @internal
  */
-async function resolveRealtimeAPIKey(client) {
+async function resolveRealtimeAPIKey(client, deferCache = false) {
     let apiKey;
-    const isProvider = await client._callApiKey((resolved) => {
+    const current = {
+        client,
+        commit: () => (apiKey === undefined ? client.apiKey : apiKey),
+    };
+    const capture = (resolved) => {
         apiKey = resolved;
-    });
-    return { apiKey: apiKey === undefined ? client.apiKey : apiKey, isProvider };
+    };
+    const invoke = () => client._callApiKey(capture);
+    const context = client[realtimeCacheContext] ?? cacheContext;
+    if (deferCache && context && !client[realtimeCacheContext]) {
+        Object.defineProperty(client, realtimeCacheContext, { value: context });
+    }
+    // An HTTP or ordinary Realtime request nested inside a WebSocket hook owns its own cache writes.
+    const isProvider = await (context ? context.run(deferCache ? current : undefined, invoke) : invoke());
+    return {
+        apiKey: apiKey === undefined ? client.apiKey : apiKey,
+        isProvider,
+        commit: () => {
+            const hookKey = current.providerKey !== undefined && apiKey !== undefined && apiKey !== current.providerKey
+                ? validateCapturedAPIKey(client, apiKey)
+                : undefined;
+            const cached = current.commit();
+            return hookKey === undefined ? validateCapturedAPIKey(client, cached) : hookKey;
+        },
+    };
 }
 
+const providerTimeoutKey = Symbol.for('openai.node.providerTimeout.v1');
+function isProviderTimeoutError(error) {
+    return (error instanceof APIConnectionTimeoutError ||
+        (error instanceof Error && providerTimeoutKey in error && error[providerTimeoutKey] === true));
+}
 /**
  * A provider factory such as `bedrock(options)` captures configuration in a
  * definition, while every OpenAI client receives a fresh runtime from
@@ -55771,7 +58506,7 @@ function configureProvider(provider) {
 }
 
 // File generated from our OpenAPI spec by Castiron. See CONTRIBUTING.md for details.
-var _OpenAI_instances, _a, _OpenAI_encoder, _OpenAI_x509Authentication, _OpenAI_x509Credential, _OpenAI_x509Fetch, _OpenAI_explicitDataResidency, _OpenAI_responseAttempts, _OpenAI_baseURLOverridden;
+var _OpenAI_instances, _a, _OpenAI_encoder, _OpenAI_x509Authentication, _OpenAI_x509Credential, _OpenAI_x509Fetch, _OpenAI_explicitDataResidency, _OpenAI_deferredTokenReadyAt, _OpenAI_responseAttempts, _OpenAI_sanitizedLoggers, _OpenAI_baseURLOverridden, _OpenAI_normalizeRetries, _OpenAI_isSensitiveLogKey, _OpenAI_sanitizeLogValue, _OpenAI_sanitizeLogger;
 function isRunningInBrowserOrBrowserWorker() {
     if (isRunningInBrowser())
         return true;
@@ -55820,7 +58555,12 @@ class OpenAI {
         _OpenAI_x509Fetch.set(this, void 0);
         // Preserve an explicit global selection without storing a second routing URL.
         _OpenAI_explicitDataResidency.set(this, false);
+        // Bridge the existing auth and transport hooks without exposing telemetry in their arguments.
+        _OpenAI_deferredTokenReadyAt.set(this, void 0);
         _OpenAI_responseAttempts.set(this, new WeakMap());
+        this._apiKeyInvocation = 0;
+        this._lastCachedAPIKeyInvocation = 0;
+        this.decisions = new Decisions(this);
         /**
          * Given a prompt, the model will return one or more predicted completions, and can also return the probabilities of alternative tokens at each position.
          */
@@ -55863,6 +58603,9 @@ class OpenAI {
          */
         this.uploads = new Uploads(this);
         this.admin = new Admin(this);
+        /**
+         * Create and manage model responses.
+         */
         this.responses = new Responses(this);
         this.live = new Live(this);
         this.realtime = new Realtime(this);
@@ -55872,6 +58615,8 @@ class OpenAI {
         this.conversations = new Conversations(this);
         /**
          * Manage and run evals in the OpenAI platform.
+         *
+         * @deprecated The Evals API is deprecated. OpenAI scheduled its shutdown for November 30, 2026. Use Promptfoo instead.
          */
         this.evals = new Evals(this);
         this.containers = new Containers(this);
@@ -55942,7 +58687,7 @@ class OpenAI {
         this.baseURL = options.baseURL;
         __classPrivateFieldSet(this, _OpenAI_explicitDataResidency, residencyBaseURL !== undefined || inheritedResidencySelection);
         this.timeout = options.timeout ?? _a.DEFAULT_TIMEOUT; /* 10 minutes */
-        this.logger = options.logger ?? console;
+        this.logger = __classPrivateFieldGet(this, _OpenAI_instances, "m", _OpenAI_sanitizeLogger).call(this, options.logger ?? console);
         const defaultLogLevel = 'warn';
         // Set default logLevel early so that we can log a warning in parseLogLevel.
         this.logLevel = defaultLogLevel;
@@ -55951,7 +58696,7 @@ class OpenAI {
                 parseLogLevel(readEnv('OPENAI_LOG'), "process.env['OPENAI_LOG']", this) ??
                 defaultLogLevel;
         this.fetchOptions = options.fetchOptions;
-        this.maxRetries = options.maxRetries ?? 2;
+        this.maxRetries = __classPrivateFieldGet(this, _OpenAI_instances, "m", _OpenAI_normalizeRetries).call(this, options.maxRetries);
         this.fetch = options.fetch ?? getDefaultFetch();
         __classPrivateFieldSet(this, _OpenAI_encoder, FallbackEncoder);
         const customHeadersEnv = provider || credential ? undefined : readEnv('OPENAI_CUSTOM_HEADERS');
@@ -56050,16 +58795,27 @@ class OpenAI {
         return this._options.defaultQuery;
     }
     /** @internal Client request headers for each new WebSocket handshake. */
-    _buildWebSocketHeaders(authHeaders) {
-        return Object.fromEntries(buildHeaders([
+    _buildWebSocketHeaders(authHeaders, removedHeaders) {
+        const context = webSocketHeaderRemovals.get(this);
+        if (context?.baseHeaders) {
+            return mergeWebSocketAuthHeaders({ headers: context.baseHeaders }, authHeaders, context.removedHeaders ?? new Set()).headers;
+        }
+        const headers = buildHeaders([
             {
                 'User-Agent': this.getUserAgent(),
+                ...getPlatformHeaders(),
                 'OpenAI-Organization': this.organization,
                 'OpenAI-Project': this.project,
             },
             authHeaders,
             this._options.defaultHeaders,
-        ]).values);
+        ]);
+        headers.nulls.forEach((name) => (removedHeaders ?? context?.removedHeaders)?.add(name));
+        const result = Object.fromEntries(headers.values);
+        if (context) {
+            context.baseHeaders = { ...result };
+        }
+        return result;
     }
     validateHeaders({ values, nulls }, schemes = {
         bearerAuth: true,
@@ -56145,11 +58901,8 @@ class OpenAI {
         return typeof this._options.apiKey === 'function';
     }
     /**
-     * Resolves a function-based API key and retains the resolved value on this client.
-     * Returns whether a provider was invoked. Internal callers can capture this
-     * invocation's key before another request updates the shared `apiKey` property.
-     * Overrides should forward `capture` or invoke it with their own resolved key
-     * to preserve invocation-local credentials in concurrent requests and Realtime factories.
+     * Resolves and retains a provider key, returning whether a provider was invoked.
+     * Overrides should forward `capture` (or call it with their resolved key) for local credentials.
      * @internal
      */
     async _callApiKey(capture) {
@@ -56162,6 +58915,8 @@ class OpenAI {
             capture?.(this.apiKey);
             return false;
         }
+        const deferredCache = getDeferredRealtimeAPIKeyCache(this);
+        const invocation = ++this._apiKeyInvocation;
         let token;
         try {
             token = await apiKey();
@@ -56176,22 +58931,76 @@ class OpenAI {
         if (typeof token !== 'string' || !token) {
             throw new OpenAIError(`Expected 'apiKey' function argument to return a string but it returned ${token}`);
         }
-        this.apiKey = token;
-        capture?.(this.apiKey);
+        const resolvedToken = token;
+        const commit = () => {
+            if (capture)
+                validateCapturedAPIKey(this, resolvedToken);
+            if (invocation < this._lastCachedAPIKeyInvocation) {
+                return resolvedToken;
+            }
+            this.apiKey = resolvedToken;
+            const cached = capture ? this.apiKey : resolvedToken;
+            this._lastCachedAPIKeyInvocation = invocation;
+            return cached;
+        };
+        if (deferredCache) {
+            deferredCache.providerKey = resolvedToken;
+            deferredCache.commit = commit;
+        }
+        const cached = deferredCache ? validateCapturedAPIKey(this, resolvedToken) : commit();
+        capture?.(cached);
         return true;
     }
     buildURL(path, query, defaultBaseURL) {
         const baseURL = (!__classPrivateFieldGet(this, _OpenAI_instances, "m", _OpenAI_baseURLOverridden).call(this) && defaultBaseURL) || this.baseURL;
-        const url = isAbsoluteURL(path)
-            ? new URL(path)
-            : new URL(baseURL + (baseURL.endsWith('/') && path.startsWith('/') ? path.slice(1) : path));
+        let url;
+        let baseQuery = {};
+        let baseParams;
+        if (isAbsoluteURL(path)) {
+            url = new URL(path);
+        }
+        else if (baseURL.includes('?')) {
+            const base = new URL(baseURL);
+            baseParams = new URLSearchParams(base.search);
+            baseQuery = Object.fromEntries(baseParams);
+            base.search = '';
+            base.hash = '';
+            url = new URL(base.toString() + (base.pathname.endsWith('/') && path.startsWith('/') ? path.slice(1) : path));
+        }
+        else {
+            url = new URL(baseURL + (baseURL.endsWith('/') && path.startsWith('/') ? path.slice(1) : path));
+        }
         const defaultQuery = this.defaultQuery();
         const pathQuery = Object.fromEntries(url.searchParams);
-        if (!isEmptyObj(defaultQuery) || !isEmptyObj(pathQuery)) {
-            query = { ...pathQuery, ...defaultQuery, ...query };
+        let overridingQuery;
+        if (!isEmptyObj(baseQuery) || !isEmptyObj(defaultQuery) || !isEmptyObj(pathQuery)) {
+            overridingQuery = { ...pathQuery, ...defaultQuery, ...query };
+            query = { ...baseQuery, ...overridingQuery };
         }
         if (typeof query === 'object' && query && !Array.isArray(query)) {
             url.search = this.stringifyQuery(query);
+            if (baseParams && overridingQuery) {
+                const seen = new Set();
+                const repeated = new Set();
+                for (const key of baseParams.keys()) {
+                    if (seen.has(key) && !hasOwn(overridingQuery, key)) {
+                        repeated.add(key);
+                    }
+                    seen.add(key);
+                }
+                if (repeated.size) {
+                    const merged = new URLSearchParams();
+                    for (const [key, value] of url.searchParams) {
+                        if (!repeated.has(key))
+                            merged.append(key, value);
+                    }
+                    for (const [key, value] of baseParams) {
+                        if (repeated.has(key))
+                            merged.append(key, value);
+                    }
+                    url.search = merged.toString();
+                }
+            }
         }
         return url.toString();
     }
@@ -56230,16 +59039,57 @@ class OpenAI {
         }));
     }
     request(options, remainingRetries = null) {
-        const authentication = __classPrivateFieldGet(this, _OpenAI_x509Authentication, "f") ?? this._workloadIdentityAuth;
-        const request = authentication instanceof X509WorkloadIdentityAuth
-            ? Promise.resolve(options).then((resolved) => authentication.runRequest(() => this.makeRequest(resolved, remainingRetries, undefined), this))
-            : this.makeRequest(options, remainingRetries, undefined);
+        const request = this.startRequest(options, remainingRetries);
         return this.responsePromise(request);
+    }
+    async startRequest(input, remainingRetries) {
+        const started = performance.now();
+        let observer;
+        try {
+            const options = await input;
+            const onRetry = options.onRetry ?? this._options.onRetry;
+            const onCallFinished = options.onCallFinished ?? this._options.onCallFinished;
+            if (onRetry || onCallFinished)
+                observer = new CallObserver(started, onRetry, onCallFinished);
+            const authentication = __classPrivateFieldGet(this, _OpenAI_x509Authentication, "f") ?? this._workloadIdentityAuth;
+            const send = () => this.makeRequest(options, remainingRetries, undefined, observer);
+            return await (authentication instanceof X509WorkloadIdentityAuth
+                ? authentication.runRequest(send, this)
+                : send());
+        }
+        catch (error) {
+            // Multipart preparation can reject before the request options resolve.
+            // Notify the original request observer and preserve the caller's rejection.
+            const failure = error instanceof RequestPreparationFailure ? error : undefined;
+            const cause = failure ? failure.cause : error;
+            if (!observer) {
+                const onCallFinished = failure?.onCallFinished ?? this._options.onCallFinished;
+                if (onCallFinished)
+                    observer = new CallObserver(started, undefined, onCallFinished);
+            }
+            observer?.failed(cause);
+            throw cause;
+        }
     }
     responsePromise(request, parse = (client, props) => this.parseResponseWithTimeout(client, props)) {
         const promise = new APIPromise(this, request, (client, props) => {
-            const resume = __classPrivateFieldGet(this, _OpenAI_responseAttempts, "f").get(props.controller)?.continueRequest;
-            return resume ? resume(() => parse(client, props)) : parse(client, props);
+            const attempt = __classPrivateFieldGet(this, _OpenAI_responseAttempts, "f").get(props.controller);
+            const resume = attempt?.continueRequest;
+            const result = resume ? resume(() => parse(client, props)) : parse(client, props);
+            const observer = attempt?.observer;
+            if (!observer)
+                return result;
+            return result.then((data) => {
+                observer.finish('success');
+                return data;
+            }, (error) => {
+                observer.failed(error);
+                throw error;
+            });
+        });
+        promise.asResponse = () => request.then((props) => {
+            __classPrivateFieldGet(this, _OpenAI_responseAttempts, "f").get(props.controller)?.observer?.finish('success');
+            return props.response;
         });
         // A body timeout can retry after the original raw response has arrived. Wait for
         // parsing before selecting the response so withResponse() reports the retry.
@@ -56307,6 +59157,12 @@ class OpenAI {
                     throw abortError();
                 }
                 if (!timedOut) {
+                    // A hook can replace the signal used by fetch. Preserve the reader's
+                    // original rejection and distinguish it from the SDK's own timeout.
+                    const signal = props.requestSignal;
+                    if (attempt?.observer && signal?.aborted && (error === signal.reason || isAbortError(error))) {
+                        attempt.observer.finish('cancelled');
+                    }
                     if (x509Authentication && error instanceof SyntaxError) {
                         throw new SyntaxError('X.509 workload identity API response contains invalid JSON.');
                     }
@@ -56318,17 +59174,22 @@ class OpenAI {
                     throw error;
                 }
                 const retriesRemaining = attempt?.retriesRemaining ?? 0;
-                if (!retriesRemaining ||
-                    attempt?.hasStreamingBody ||
-                    props.options.__metadata?.['hasStreamingBody'] ||
-                    (globalThis.ReadableStream &&
-                        props.options.body instanceof globalThis.ReadableStream) ||
-                    (typeof props.options.body === 'object' &&
-                        props.options.body !== null &&
-                        (Symbol.asyncIterator in props.options.body ||
-                            (Symbol.iterator in props.options.body &&
-                                'next' in props.options.body &&
-                                typeof props.options.body.next === 'function')))) {
+                // A hook may have replaced the body after encoding. Keep the timeout decision and summary in sync.
+                const hasStreamingBody = attempt?.hasStreamingBody ||
+                    (retriesRemaining > 0 &&
+                        (props.options.__metadata?.['hasStreamingBody'] ||
+                            (globalThis.ReadableStream &&
+                                props.options.body instanceof globalThis.ReadableStream) ||
+                            (typeof props.options.body === 'object' &&
+                                props.options.body !== null &&
+                                (Symbol.asyncIterator in props.options.body ||
+                                    (Symbol.iterator in props.options.body &&
+                                        'next' in props.options.body &&
+                                        typeof props.options.body.next === 'function')))));
+                if (!retriesRemaining || hasStreamingBody) {
+                    if (attempt?.observer) {
+                        attempt.observer.stopReason = hasStreamingBody ? 'streaming_body' : 'retries_exhausted';
+                    }
                     throw new APIConnectionTimeoutError();
                 }
                 if (timer !== undefined)
@@ -56336,7 +59197,7 @@ class OpenAI {
                 if (abortListener)
                     callerSignal?.removeEventListener('abort', abortListener);
                 abortListener = undefined;
-                const next = await this.retryRequest(props.options, retriesRemaining, props.retryOfRequestLogID ?? props.requestLogID, undefined, props.requestSignal);
+                const next = await this.retryRequest(props.options, retriesRemaining, props.retryOfRequestLogID ?? props.requestLogID, attempt?.observer, 'timeout', undefined, props.requestSignal);
                 Object.assign(props, next);
             }
             finally {
@@ -56347,51 +59208,117 @@ class OpenAI {
             }
         }
     }
-    /** Keeps terminal X.509 error-body consumption inside the original logical request deadline. */
-    async readX509ResponseError(response, options, timeout, controller, authentication) {
+    /** Reading the final HTTP error body uses the time left after receiving headers. */
+    async readResponseError(response, options, timeout, controller, monotonicStart, requestSignal) {
+        const authentication = __classPrivateFieldGet(this, _OpenAI_x509Authentication, "f");
         const deadline = new AbortController();
-        const callerSignal = controller.signal;
-        let timedOut = false;
-        const cancel = () => deadline.abort(callerSignal.reason);
-        callerSignal.addEventListener('abort', cancel, { once: true });
-        if (callerSignal.aborted) {
+        // The transport can also be aborted by the SDK's own fetch timeout.
+        const x509Signal = authentication ? controller.signal : undefined;
+        const signals = authentication ? [x509Signal] : [requestSignal, options.signal];
+        const cancel = () => deadline.abort(x509Signal?.reason);
+        x509Signal?.addEventListener('abort', cancel, { once: true });
+        if (x509Signal?.aborted)
             cancel();
-        }
-        try {
-            const remaining = authentication.remainingTimeout(options, timeout);
-            const expiration = authentication.waitForRetry(remaining, deadline.signal).then(() => {
-                throw new APIConnectionTimeoutError();
-            });
-            const body = await Promise.race([
-                response.text().catch(() => 'X.509 workload identity API response body could not be read.'),
-                expiration,
-            ]);
-            if (callerSignal.aborted) {
-                throw this._makeUserAbortError(callerSignal);
+        let reader;
+        const readBody = async (expiresAt) => {
+            // Leave reader ownership with instance and subclass text() overrides.
+            let prototype = Object.getPrototypeOf(response);
+            while (prototype &&
+                Object.getOwnPropertyDescriptor(prototype, Symbol.toStringTag)?.value !== 'Response') {
+                prototype = Object.getPrototypeOf(prototype);
             }
+            const text = response.text;
+            if (!prototype || text !== Object.getOwnPropertyDescriptor(prototype, 'text')?.value) {
+                return text.call(response);
+            }
+            const body = response.body;
+            if (!body?.getReader || response.bodyUsed)
+                return text.call(response);
+            // Undici acquires the reader synchronously in text(). Capture it for cancellation while
+            // letting the original response decode or redact its own error. Never change a prototype.
+            const original = Object.getOwnPropertyDescriptor(body, 'getReader');
+            const getReader = body.getReader.bind(body);
+            const capture = (options) => {
+                if (options?.mode === 'byob')
+                    return getReader(options);
+                reader = getReader();
+                const read = reader.read.bind(reader);
+                let chunks = 0;
+                reader.read = async () => {
+                    // Immediately readable chunks can starve both timeout and caller abort timers.
+                    if (++chunks % 256 === 0)
+                        await sleep(0, deadline.signal);
+                    if (performance.now() >= expiresAt)
+                        throw new APIConnectionTimeoutError();
+                    return read();
+                };
+                return reader;
+            };
+            const installed = Reflect.defineProperty(body, 'getReader', {
+                configurable: true,
+                writable: true,
+                value: capture,
+            });
+            try {
+                return text.call(response);
+            }
+            finally {
+                if (installed && body.getReader === capture) {
+                    if (original)
+                        Object.defineProperty(body, 'getReader', original);
+                    else
+                        Reflect.deleteProperty(body, 'getReader');
+                }
+            }
+        };
+        try {
+            const started = performance.now();
+            const remaining = authentication?.remainingTimeout(options, timeout) ?? monotonicStart + timeout - started;
+            if (remaining <= 0)
+                throw new APIConnectionTimeoutError();
+            const wait = authentication
+                ? authentication.waitForRetry(remaining, deadline.signal)
+                : sleep(remaining, deadline.signal, ...signals);
+            const expiresAt = started + remaining;
+            const expiration = wait.then(() => null);
+            // Preserve the HTTP status on read failures, including synchronous throws from custom fetch.
+            const text = readBody(expiresAt).catch((err) => authentication
+                ? 'X.509 workload identity API response body could not be read.'
+                : castToError(err).message);
+            const body = await Promise.race([text, expiration]);
+            // A custom text() can finish past the deadline before the timer gets a turn.
+            if (body === null || performance.now() >= expiresAt)
+                throw new APIConnectionTimeoutError();
+            const aborted = signals.find((signal) => signal?.aborted);
+            if (aborted)
+                throw this._makeUserAbortError(aborted);
             return body;
         }
         catch (error) {
-            if (error instanceof APIConnectionTimeoutError) {
-                timedOut = !callerSignal.aborted;
+            const aborted = signals.find((signal) => signal?.aborted);
+            if (aborted || error instanceof APIConnectionTimeoutError) {
                 controller.abort();
-                void CancelReadableStream(response.body).catch(() => undefined);
+                const cancellation = reader ? reader.cancel() : CancelReadableStream(response.body);
+                void cancellation.catch(() => undefined);
             }
-            if (callerSignal.aborted && !timedOut) {
-                throw this._makeUserAbortError(callerSignal);
+            if (aborted && !(error instanceof APIUserAbortError)) {
+                throw this._makeUserAbortError(aborted);
             }
             throw error;
         }
         finally {
-            callerSignal.removeEventListener('abort', cancel);
+            reader?.releaseLock();
+            x509Signal?.removeEventListener('abort', cancel);
             deadline.abort();
         }
     }
-    async makeRequest(optionsInput, retriesRemaining, retryOfRequestLogID) {
-        const options = await optionsInput;
-        const maxRetries = options.maxRetries ?? this.maxRetries;
+    async makeRequest(options, retriesRemaining, retryOfRequestLogID, observer) {
+        const maxRetries = __classPrivateFieldGet(this, _OpenAI_instances, "m", _OpenAI_normalizeRetries).call(this, options.maxRetries ?? this.maxRetries);
         if (retriesRemaining == null) {
             retriesRemaining = maxRetries;
+        }
+        else {
+            retriesRemaining = Math.min(__classPrivateFieldGet(this, _OpenAI_instances, "m", _OpenAI_normalizeRetries).call(this, retriesRemaining), maxRetries);
         }
         const x509Authentication = __classPrivateFieldGet(this, _OpenAI_x509Authentication, "f");
         x509Authentication?.beginRequestPreparation();
@@ -56410,7 +59337,11 @@ class OpenAI {
                     options.__metadata = { ...options.__metadata, hasStreamingBody: true };
                 }
                 await this.prepareRequest(built.req, { url: built.url, options });
-                await this._provider?.prepareRequest?.(built.req, { url: built.url, options });
+                await this._provider?.prepareRequest?.(built.req, {
+                    url: built.url,
+                    options,
+                    timeout: built.timeout,
+                });
                 x509Authentication.beginRequestPlanning();
                 x509Authentication.authorizePlannedRequest(built.url, built.req, built.timeout, true);
                 if (X509WorkloadIdentityAuth.isStreamingRequestBody(built.req.body)) {
@@ -56438,11 +59369,13 @@ class OpenAI {
         }
         catch (error) {
             x509Authentication?.retireRequestBody();
-            if (x509Authentication &&
-                retriesRemaining &&
-                !options.__metadata?.['hasStreamingBody'] &&
-                X509WorkloadIdentityAuth.isRetryableFailure(error)) {
-                return await this.retryRequest(options, retriesRemaining, retryOfRequestLogID ?? 'x509-token-exchange', X509WorkloadIdentityAuth.retryHeaders(error));
+            if (x509Authentication && X509WorkloadIdentityAuth.isRetryableFailure(error)) {
+                const streaming = options.__metadata?.['hasStreamingBody'];
+                if (retriesRemaining && !streaming) {
+                    return await this.retryRequest(options, retriesRemaining, retryOfRequestLogID ?? 'x509-token-exchange', observer, 'authentication', X509WorkloadIdentityAuth.retryHeaders(error));
+                }
+                if (observer)
+                    observer.stopReason = streaming ? 'streaming_body' : 'retries_exhausted';
             }
             throw error;
         }
@@ -56452,9 +59385,32 @@ class OpenAI {
             : built.timeout;
         x509Authentication?.bindRequest(options, req, this.adminAPIKey);
         let hasStreamingBody = options.__metadata?.['hasStreamingBody'] === true;
+        let providerAuthStartedAt;
+        let providerAuthTimeout;
         if (!x509Authentication) {
             await this.prepareRequest(req, { url, options });
-            await this._provider?.prepareRequest?.(req, { url, options });
+            if (this._provider?.timeoutIncludesAuth) {
+                providerAuthStartedAt = { wallTime: Date.now(), monotonicTime: performance.now() };
+            }
+            try {
+                await this._provider?.prepareRequest?.(req, { url, options, timeout });
+            }
+            catch (error) {
+                if (!providerAuthStartedAt || !isProviderTimeoutError(error)) {
+                    // A provider loaded from another SDK copy has its own error classes.
+                    // Both copies observe the same caller and prepared request signals.
+                    if (observer && (options.signal?.aborted || req.signal?.aborted)) {
+                        observer.finish('cancelled');
+                    }
+                    throw error;
+                }
+                providerAuthTimeout = error;
+            }
+        }
+        // Request and provider hooks can replace the encoded body on any attempt.
+        const finalizeResponseParser = options.__metadata?.['finalizeResponseParser'];
+        if (typeof finalizeResponseParser === 'function') {
+            await finalizeResponseParser(req.body);
         }
         x509Authentication?.adoptRequestHeaders(req);
         if (x509Authentication && X509WorkloadIdentityAuth.isStreamingRequestBody(req.body)) {
@@ -56463,7 +59419,8 @@ class OpenAI {
         /** Not an API request ID, just for correlating local log entries. */
         const requestLogID = 'log_' + ((Math.random() * (1 << 24)) | 0).toString(16).padStart(6, '0');
         const retryLogStr = retryOfRequestLogID === undefined ? '' : `, retryOf: ${retryOfRequestLogID}`;
-        const startTime = x509Authentication?.requestStartedAt(options) ?? Date.now();
+        let monotonicStart = providerAuthStartedAt?.monotonicTime ?? performance.now();
+        const startTime = x509Authentication?.requestStartedAt(options) ?? providerAuthStartedAt?.wallTime ?? Date.now();
         if (this.logLevel === 'debug') {
             // Summarize serialized strings without reparsing or re-running caller serialization hooks.
             const body = typeof req.body === 'string' ? { type: 'string', length: req.body.length } : req.body;
@@ -56486,12 +59443,32 @@ class OpenAI {
         const controller = x509Authentication || this.fetchWithTimeout === _a.prototype.fetchWithTimeout
             ? createRequestController(req.signal ?? (x509Authentication ? callerSignal : undefined), x509Authentication ? callerSignal : undefined)
             : new AbortController();
-        const remainingTimeout = x509Authentication?.remainingTimeout(options, timeout) ?? timeout;
+        const remainingTimeout = x509Authentication?.remainingTimeout(options, timeout) ??
+            (providerAuthStartedAt ? timeout - (performance.now() - providerAuthStartedAt.monotonicTime) : timeout);
+        if (providerAuthStartedAt && remainingTimeout <= 0) {
+            providerAuthTimeout ?? (providerAuthTimeout = new APIConnectionTimeoutError());
+        }
         const fetchWithAuth = x509Authentication ? _a.prototype.fetchWithAuth : this.fetchWithAuth;
         x509Authentication?.releaseRequestBody(req.body);
-        const response = await fetchWithAuth
-            .call(this, url, req, remainingTimeout, controller, security)
-            .catch(castToError);
+        let response;
+        let tokenFailed;
+        try {
+            response =
+                providerAuthTimeout ??
+                    (await fetchWithAuth.call(this, url, req, remainingTimeout, controller, security).catch(castToError));
+        }
+        finally {
+            // A custom dispatch hook can throw before returning a promise. Count that
+            // invocation without converting its exception into a retryable rejection.
+            const tokenReadyAt = __classPrivateFieldGet(this, _OpenAI_deferredTokenReadyAt, "f")?.get(controller);
+            __classPrivateFieldGet(this, _OpenAI_deferredTokenReadyAt, "f")?.delete(controller);
+            tokenFailed = tokenReadyAt === 'failed' && response instanceof globalThis.Error;
+            // Legacy token exchange precedes the transport timer. Providers can explicitly include auth.
+            if (!providerAuthStartedAt && typeof tokenReadyAt === 'number')
+                monotonicStart = tokenReadyAt;
+            if (!providerAuthTimeout && !tokenFailed)
+                observer?.sent();
+        }
         const headersTime = Date.now();
         if (response instanceof globalThis.Error) {
             const retryMessage = `retrying, ${retriesRemaining} attempts remaining`;
@@ -56504,28 +59481,46 @@ class OpenAI {
             // others do not provide enough information to distinguish timeouts from other connection errors
             const isTimeout = isAbortError(response) ||
                 /timed? ?out/i.test(String(response) + ('cause' in response ? String(response.cause) : ''));
-            if (retriesRemaining &&
-                !hasStreamingBody &&
-                (!x509Authentication || isTransientX509ConnectionError(response))) {
-                loggerFor(this).info(`[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} - ${retryMessage}`);
-                loggerFor(this).debug(`[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} (${retryMessage})`, formatRequestDetails({
+            const shouldRetry = !x509Authentication || isTransientX509ConnectionError(response);
+            if (retriesRemaining && !hasStreamingBody && shouldRetry) {
+                if (this.logLevel === 'info' || this.logLevel === 'debug') {
+                    loggerFor(this).info(`[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} - ${retryMessage}`);
+                }
+                if (this.logLevel === 'debug') {
+                    loggerFor(this).debug(`[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} (${retryMessage})`, formatRequestDetails({
+                        retryOfRequestLogID,
+                        url,
+                        durationMs: headersTime - startTime,
+                        message: x509Authentication
+                            ? 'X.509 workload identity API connection failed.'
+                            : response.message,
+                    }));
+                }
+                return this.retryRequest(options, retriesRemaining, retryOfRequestLogID ?? requestLogID, observer, tokenFailed ? 'authentication' : isTimeout ? 'timeout' : 'connection', undefined, req.signal);
+            }
+            if (observer) {
+                observer.stopReason = !shouldRetry
+                    ? 'non_retryable'
+                    : hasStreamingBody
+                        ? 'streaming_body'
+                        : 'retries_exhausted';
+            }
+            const terminalMessage = !shouldRetry
+                ? 'error; not retryable'
+                : hasStreamingBody
+                    ? 'error; streaming body cannot be retried'
+                    : 'error; no more retries left';
+            if (this.logLevel === 'info' || this.logLevel === 'debug') {
+                loggerFor(this).info(`[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} - ${terminalMessage}`);
+            }
+            if (this.logLevel === 'debug') {
+                loggerFor(this).debug(`[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} (${terminalMessage})`, formatRequestDetails({
                     retryOfRequestLogID,
                     url,
                     durationMs: headersTime - startTime,
                     message: x509Authentication ? 'X.509 workload identity API connection failed.' : response.message,
                 }));
-                return this.retryRequest(options, retriesRemaining, retryOfRequestLogID ?? requestLogID, undefined, req.signal);
             }
-            const terminalMessage = hasStreamingBody
-                ? 'error; streaming body cannot be retried'
-                : 'error; no more retries left';
-            loggerFor(this).info(`[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} - ${terminalMessage}`);
-            loggerFor(this).debug(`[${requestLogID}] connection ${isTimeout ? 'timed out' : 'failed'} (${terminalMessage})`, formatRequestDetails({
-                retryOfRequestLogID,
-                url,
-                durationMs: headersTime - startTime,
-                message: x509Authentication ? 'X.509 workload identity API connection failed.' : response.message,
-            }));
             if (response instanceof OAuthError || response instanceof SubjectTokenProviderError) {
                 throw response;
             }
@@ -56554,12 +59549,15 @@ class OpenAI {
                 cause: response,
             });
         }
-        const specialHeaders = [...response.headers.entries()]
-            .filter(([name]) => name === 'x-request-id')
-            .map(([name, value]) => ', ' + name + ': ' + JSON.stringify(value))
-            .join('');
-        const responseInfo = `[${requestLogID}${retryLogStr}${specialHeaders}] ${req.method} ${redactURL(url)} ${response.ok ? 'succeeded' : 'failed'} with status ${response.status} in ${headersTime - startTime}ms`;
+        observer?.received(response);
+        const formatResponseInfo = (received, requestID = received.headers.get('x-request-id')) => {
+            const requestIDHeader = requestID == null ? '' : ', x-request-id: ' + JSON.stringify(requestID);
+            return `[${requestLogID}${retryLogStr}${requestIDHeader}] ${req.method} ${redactURL(url)} ${received.ok ? 'succeeded' : 'failed'} with status ${received.status} in ${headersTime - startTime}ms`;
+        };
         if (!response.ok) {
+            // A custom transport can change both the headers and log level during cancellation.
+            // Snapshot the original request ID before awaiting the retry decision.
+            const originalRequestID = response.headers.get('x-request-id');
             const rejectedX509Credential = response.status === 401 &&
                 x509Authentication &&
                 security.bearerAuth &&
@@ -56567,13 +59565,12 @@ class OpenAI {
             if (rejectedX509Credential) {
                 x509Authentication.invalidateToken();
             }
-            if (response.status === 401 &&
+            const canRefreshWorkloadToken = response.status === 401 &&
                 (x509Authentication || this._workloadIdentityAuth) &&
                 security.bearerAuth &&
                 (!x509Authentication || x509Authentication.usedWorkloadToken(options)) &&
-                (!x509Authentication || retriesRemaining > 0) &&
-                !hasStreamingBody &&
-                !options.__metadata?.['workloadIdentityTokenRefreshed']) {
+                !options.__metadata?.['workloadIdentityTokenRefreshed'];
+            if (canRefreshWorkloadToken && (!x509Authentication || retriesRemaining > 0) && !hasStreamingBody) {
                 if (x509Authentication) {
                     void CancelReadableStream(response.body).catch(() => undefined);
                 }
@@ -56588,7 +59585,7 @@ class OpenAI {
                         workloadIdentityTokenRefreshed: true,
                     },
                 };
-                return this.makeRequest(replayOptions, x509Authentication ? retriesRemaining - 1 : retriesRemaining, retryOfRequestLogID ?? requestLogID);
+                return this.makeRequest(replayOptions, x509Authentication ? retriesRemaining - 1 : retriesRemaining, retryOfRequestLogID ?? requestLogID, observer);
             }
             const shouldRetry = rejectedX509Credential && options.__metadata?.['workloadIdentityTokenRefreshed']
                 ? false
@@ -56602,52 +59599,72 @@ class OpenAI {
                 else {
                     await CancelReadableStream(response.body);
                 }
-                loggerFor(this).info(`${responseInfo} - ${retryMessage}`);
+                if (this.logLevel === 'info' || this.logLevel === 'debug') {
+                    loggerFor(this).info(`${formatResponseInfo(response, originalRequestID)} - ${retryMessage}`);
+                }
+                if (this.logLevel === 'debug') {
+                    loggerFor(this).debug(`[${requestLogID}] response error (${retryMessage})`, formatRequestDetails({
+                        retryOfRequestLogID,
+                        url: response.url,
+                        status: response.status,
+                        headers: response.headers,
+                        durationMs: headersTime - startTime,
+                    }));
+                }
+                return this.retryRequest(options, retriesRemaining, retryOfRequestLogID ?? requestLogID, observer, 'http', response.headers, req.signal);
+            }
+            // A 401 may allow a token refresh even when ordinary HTTP policy denies a retry.
+            const retryable = shouldRetry || canRefreshWorkloadToken;
+            if (observer) {
+                observer.stopReason = !retryable
+                    ? 'non_retryable'
+                    : hasStreamingBody
+                        ? 'streaming_body'
+                        : 'retries_exhausted';
+            }
+            const retryMessage = retryable
+                ? hasStreamingBody
+                    ? `error; streaming body cannot be retried`
+                    : `error; no more retries left`
+                : `error; not retryable`;
+            if (this.logLevel === 'info' || this.logLevel === 'debug') {
+                loggerFor(this).info(`${formatResponseInfo(response, originalRequestID)} - ${retryMessage}`);
+            }
+            const errText = await this.readResponseError(response, options, timeout, controller, monotonicStart, req.signal);
+            const errJSON = safeJSON(errText);
+            const errMessage = errJSON ? undefined : errText;
+            if (this.logLevel === 'debug') {
                 loggerFor(this).debug(`[${requestLogID}] response error (${retryMessage})`, formatRequestDetails({
                     retryOfRequestLogID,
                     url: response.url,
                     status: response.status,
                     headers: response.headers,
-                    durationMs: headersTime - startTime,
+                    message: errMessage,
+                    durationMs: Date.now() - startTime,
                 }));
-                return this.retryRequest(options, retriesRemaining, retryOfRequestLogID ?? requestLogID, response.headers, req.signal);
             }
-            const retryMessage = shouldRetry
-                ? hasStreamingBody
-                    ? `error; streaming body cannot be retried`
-                    : `error; no more retries left`
-                : `error; not retryable`;
-            loggerFor(this).info(`${responseInfo} - ${retryMessage}`);
-            const errText = x509Authentication
-                ? await this.readX509ResponseError(response, options, timeout, controller, x509Authentication)
-                : await response.text().catch((err) => castToError(err).message);
-            const errJSON = safeJSON(errText);
-            const errMessage = errJSON ? undefined : errText;
-            loggerFor(this).debug(`[${requestLogID}] response error (${retryMessage})`, formatRequestDetails({
+            const err = this.makeStatusError(response.status, errJSON, errMessage, response.headers);
+            throw err;
+        }
+        if (this.logLevel === 'info' || this.logLevel === 'debug') {
+            loggerFor(this).info(formatResponseInfo(response));
+        }
+        if (this.logLevel === 'debug') {
+            loggerFor(this).debug(`[${requestLogID}] response start`, formatRequestDetails({
                 retryOfRequestLogID,
                 url: response.url,
                 status: response.status,
                 headers: response.headers,
-                message: errMessage,
-                durationMs: Date.now() - startTime,
+                durationMs: headersTime - startTime,
             }));
-            const err = this.makeStatusError(response.status, errJSON, errMessage, response.headers);
-            throw err;
         }
-        loggerFor(this).info(responseInfo);
-        loggerFor(this).debug(`[${requestLogID}] response start`, formatRequestDetails({
-            retryOfRequestLogID,
-            url: response.url,
-            status: response.status,
-            headers: response.headers,
-            durationMs: headersTime - startTime,
-        }));
         const continueRequest = x509Authentication?.continuation();
         x509Authentication?.releaseRequestCredentials();
         __classPrivateFieldGet(this, _OpenAI_responseAttempts, "f").set(controller, {
             timeout,
             retriesRemaining,
             hasStreamingBody,
+            ...(observer ? { observer } : {}),
             ...(x509Authentication ? { authentication: x509Authentication } : {}),
             helperMethod: options.__metadata?.['helperMethod'],
             ...(continueRequest ? { continueRequest } : {}),
@@ -56668,10 +59685,7 @@ class OpenAI {
             : { method: 'get', path, ...opts });
     }
     requestAPIList(Page, options) {
-        const authentication = __classPrivateFieldGet(this, _OpenAI_x509Authentication, "f") ?? this._workloadIdentityAuth;
-        const request = authentication instanceof X509WorkloadIdentityAuth
-            ? Promise.resolve(options).then((resolved) => authentication.runRequest(() => this.makeRequest(resolved, null, undefined), this))
-            : this.makeRequest(options, null, undefined);
+        const request = this.startRequest(options, null);
         const page = new PagePromise(this, request, Page);
         const guarded = this.responsePromise(request, async (client, props) => {
             const body = await this.parseResponseWithTimeout(client, props);
@@ -56680,6 +59694,7 @@ class OpenAI {
         page.then = guarded.then.bind(guarded);
         page.catch = guarded.catch.bind(guarded);
         page.finally = guarded.finally.bind(guarded);
+        page.asResponse = guarded.asResponse.bind(guarded);
         page.withResponse = guarded.withResponse.bind(guarded);
         page._thenUnwrap = guarded._thenUnwrap.bind(guarded);
         return page;
@@ -56692,8 +59707,16 @@ class OpenAI {
             const headers = init.headers;
             const authHeader = headers.get('Authorization');
             if (authHeader === `Bearer ${WORKLOAD_IDENTITY_API_KEY_PLACEHOLDER}`) {
-                const token = await this._workloadIdentityAuth.getToken();
-                headers.set('Authorization', `Bearer ${token}`);
+                const readyAt = (__classPrivateFieldSet(this, _OpenAI_deferredTokenReadyAt, __classPrivateFieldGet(this, _OpenAI_deferredTokenReadyAt, "f") ?? new WeakMap()));
+                try {
+                    const token = await this._workloadIdentityAuth.getToken();
+                    headers.set('Authorization', `Bearer ${token}`);
+                    readyAt.set(controller, performance.now());
+                }
+                catch (error) {
+                    readyAt.set(controller, 'failed');
+                    throw error;
+                }
             }
         }
         const fetchWithTimeout = __classPrivateFieldGet(this, _OpenAI_x509Fetch, "f") ? _a.prototype.fetchWithTimeout : this.fetchWithTimeout;
@@ -56757,34 +59780,89 @@ class OpenAI {
             return true;
         return false;
     }
-    async retryRequest(options, retriesRemaining, requestLogID, responseHeaders, requestSignal = options.signal) {
+    async retryRequest(options, retriesRemaining, requestLogID, observer, reason, responseHeaders, requestSignal = options.signal) {
         let timeoutMillis;
-        // Note the `retry-after-ms` header may not be standard, but is a good idea and we'd like proactive support for it.
-        const retryAfterMillisHeader = responseHeaders?.get('retry-after-ms');
+        let delaySource = 'backoff';
+        // Number requires the whole value. Exclude its non-decimal forms and skip empty headers.
+        const parseDelay = (value) => (/^0[box]/i.test(value) ? NaN : Number(value));
+        const retryAfterMillisHeader = responseHeaders?.get('retry-after-ms')?.trim();
+        let rejectedMillis;
         if (retryAfterMillisHeader) {
-            const timeoutMs = parseFloat(retryAfterMillisHeader);
-            if (!Number.isNaN(timeoutMs)) {
-                timeoutMillis = timeoutMs;
+            const timeoutMs = parseDelay(retryAfterMillisHeader);
+            if (Number.isFinite(timeoutMs)) {
+                if (timeoutMs < 0) {
+                    rejectedMillis = timeoutMs;
+                }
+                else {
+                    timeoutMillis = timeoutMs;
+                    delaySource = 'retry-after-ms';
+                }
             }
         }
-        // About the Retry-After header: https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Retry-After
-        const retryAfterHeader = responseHeaders?.get('retry-after');
+        // Keep the existing parser for secondary fields that were already eligible.
+        const newlyConsidered = timeoutMillis === undefined &&
+            retryAfterMillisHeader !== undefined &&
+            !Number.isNaN(parseFloat(retryAfterMillisHeader));
+        const rawRetryAfter = responseHeaders?.get('retry-after');
+        // Check before trim() can erase a non-ASCII space or control character.
+        const retryAfterHeader = newlyConsidered && rawRetryAfter && /[^\t\x20-\x7e]/.test(rawRetryAfter)
+            ? undefined
+            : rawRetryAfter?.trim();
+        const parseDateDelay = (value) => {
+            if (!newlyConsidered)
+                return Date.parse(value) - Date.now();
+            // Normalize the two obsolete HTTP forms to GMT and reject dates the runtime silently fixes.
+            const now = Date.now();
+            let standard = value;
+            if (value.length === 24) {
+                standard = value
+                    .replace(/^(\w{3}) (\w{3}) ([ \d]\d) (\d\d:\d\d:\d\d) (\d{4})$/, '$1, $3 $2 $5 $4 GMT')
+                    .replace(',  ', ', 0');
+            }
+            else if (value.indexOf(',') > 3) {
+                const rfc850 = /^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d\d)-(\w{3})-(\d\d) (\d\d:\d\d:\d\d) GMT$/.exec(value);
+                if (!rfc850)
+                    return NaN;
+                // A two-digit year more than 50 years ahead belongs in the previous century.
+                const limit = new Date(now);
+                const month = limit.getUTCMonth();
+                limit.setUTCFullYear(limit.getUTCFullYear() + 50);
+                // Keep a February 29 cutoff from rolling into March in a non-leap year.
+                if (limit.getUTCMonth() !== month)
+                    limit.setUTCHours(0, 0, 0, -1);
+                const year = Math.floor(limit.getUTCFullYear() / 100) * 100 + Number(rfc850[4]);
+                const format = (yyyy) => `${value.slice(0, 3)}, ${rfc850[2]} ${rfc850[3]} ${yyyy} ${rfc850[5]} GMT`;
+                standard = format(year);
+                if (Date.parse(standard) > limit.getTime())
+                    standard = format(year - 100);
+            }
+            if (standard.length !== 29)
+                return NaN;
+            const date = Date.parse(standard);
+            return new Date(date).toUTCString() === standard ? date - now : NaN;
+        };
         if (retryAfterHeader && timeoutMillis === undefined) {
-            const timeoutSeconds = parseFloat(retryAfterHeader);
+            delaySource = 'retry-after';
+            const timeoutSeconds = parseDelay(retryAfterHeader);
             if (!Number.isNaN(timeoutSeconds)) {
                 timeoutMillis = timeoutSeconds * 1000;
             }
-            else {
-                timeoutMillis = Date.parse(retryAfterHeader) - Date.now();
+            else if (Number.isNaN(parseFloat(retryAfterHeader))) {
+                // Date.parse can read a malformed numeric delay such as "1junk" as a date.
+                timeoutMillis = parseDateDelay(retryAfterHeader);
             }
         }
+        const serverDelayMs = timeoutMillis !== undefined && Number.isFinite(timeoutMillis) && timeoutMillis >= 0
+            ? timeoutMillis
+            : (rejectedMillis ?? timeoutMillis);
         // If the API asks us to wait a certain amount of time, just do what it
         // says, but otherwise calculate a default
         if (timeoutMillis === undefined ||
             !Number.isFinite(timeoutMillis) ||
             timeoutMillis < 0 ||
             timeoutMillis > 60 * 1000) {
-            const maxRetries = options.maxRetries ?? this.maxRetries;
+            const maxRetries = __classPrivateFieldGet(this, _OpenAI_instances, "m", _OpenAI_normalizeRetries).call(this, options.maxRetries ?? this.maxRetries);
+            delaySource = 'backoff';
             timeoutMillis = this.calculateDefaultRetryTimeoutMillis(retriesRemaining, maxRetries);
         }
         const x509Authentication = __classPrivateFieldGet(this, _OpenAI_x509Authentication, "f");
@@ -56794,23 +59872,38 @@ class OpenAI {
                 throw new APIConnectionTimeoutError();
             }
         }
-        if (x509Authentication) {
-            await x509Authentication.waitForRetry(timeoutMillis, x509Authentication.effectiveSignal());
+        if (observer && !requestSignal?.aborted && !options.signal?.aborted) {
+            // A legacy 401 can replay once without consuming a retry. X.509 uses the regular budget.
+            const canReplay401 = this._workloadIdentityAuth &&
+                !x509Authentication &&
+                (options.__security ?? { bearerAuth: true }).bearerAuth &&
+                !options.__metadata?.['workloadIdentityTokenRefreshed'];
+            const remainingSends = retriesRemaining + (canReplay401 ? 1 : 0);
+            observer.scheduled(reason, remainingSends, serverDelayMs, timeoutMillis, delaySource);
         }
-        else {
-            const retrySignals = requestSignal === options.signal ? [requestSignal] : [requestSignal, options.signal];
-            try {
-                await sleep(timeoutMillis, ...retrySignals);
+        const waitStarted = observer ? performance.now() : 0;
+        try {
+            if (x509Authentication) {
+                await x509Authentication.waitForRetry(timeoutMillis, x509Authentication.effectiveSignal());
             }
-            catch (error) {
-                const abortedSignal = retrySignals.find((signal) => signal?.aborted);
-                if (abortedSignal) {
-                    throw this._makeUserAbortError(abortedSignal);
+            else {
+                const retrySignals = requestSignal === options.signal ? [requestSignal] : [requestSignal, options.signal];
+                try {
+                    await sleep(timeoutMillis, ...retrySignals);
                 }
-                throw error;
+                catch (error) {
+                    const abortedSignal = retrySignals.find((signal) => signal?.aborted);
+                    if (abortedSignal) {
+                        throw this._makeUserAbortError(abortedSignal);
+                    }
+                    throw error;
+                }
             }
         }
-        return this.makeRequest(options, retriesRemaining - 1, requestLogID);
+        finally {
+            observer?.waited(waitStarted);
+        }
+        return this.makeRequest(options, retriesRemaining - 1, requestLogID, observer);
     }
     calculateDefaultRetryTimeoutMillis(retriesRemaining, maxRetries) {
         const initialRetryDelay = 0.5;
@@ -56873,13 +59966,115 @@ class OpenAI {
         const authenticationHeaders = this._provider || x509Authentication
             ? undefined
             : await this.authHeaders(inputOptions, inputOptions.__security ?? { bearerAuth: true });
-        const { bodyHeaders, body, isStreamingBody } = this.buildBody({ options });
+        if (options.__metadata?.['finalizeMultipart'] === true && hasUploadableValue(options.body)) {
+            // Multipart encoding owns its Content-Type; retain all other caller headers.
+            const multipartHeaders = buildHeaders([options.headers]);
+            multipartHeaders.values.delete('content-type');
+            multipartHeaders.nulls.delete('content-type');
+            const finalized = await maybeMultipartFormRequestOptions({ ...options, headers: multipartHeaders }, this, options.__metadata?.['preserveMultipartFilenames'] === true ? { stripFilenames: false } : undefined);
+            inputOptions.body = options.body = finalized.body;
+            // Encoding headers belong to this body; keep caller headers for a replacement on retry.
+            options.headers = finalized.headers;
+            inputOptions.__metadata = options.__metadata = {
+                ...finalized.__metadata,
+                finalizedMultipart: {
+                    body: finalized.body,
+                    contentType: buildHeaders([finalized.headers]).values.get('content-type'),
+                },
+            };
+        }
+        if (options.__metadata?.['streamFromBody'] === true) {
+            finalizeStreamingFormRequestOptions(options);
+            inputOptions.stream = options.stream;
+        }
+        const isRawJSON = JSON
+            .isRawJSON;
+        let jsonRoot;
+        let jsonRootVisited = false;
+        let jsonStream = false;
+        let jsonSerialized = false;
+        const stopObserving = options.__metadata?.['streamFromBody'] === true &&
+            typeof options.body === 'object' &&
+            options.body !== null
+            ? observeJSONRequestBody(options.body, {
+                value(holder, key, value) {
+                    if (!jsonRootVisited) {
+                        jsonRootVisited = true;
+                        jsonRoot = value;
+                    }
+                    else if (holder === jsonRoot && key === 'stream') {
+                        jsonStream = value === true;
+                        if (isRawJSON?.(value)) {
+                            jsonStream = value.rawJSON === 'true';
+                        }
+                        else if (value !== null && typeof value === 'object') {
+                            try {
+                                // JSON.stringify unboxes Boolean objects using their internal value.
+                                jsonStream = Boolean.prototype.valueOf.call(value);
+                            }
+                            catch {
+                                // Other objects are not boolean stream discriminators.
+                            }
+                        }
+                    }
+                    return undefined;
+                },
+                complete() {
+                    jsonSerialized = true;
+                },
+            })
+            : undefined;
+        let encodedBody;
+        try {
+            encodedBody = this.buildBody({ options });
+        }
+        finally {
+            stopObserving?.();
+        }
+        const { bodyHeaders, body, isStreamingBody } = encodedBody;
+        // Capture the local response parser after serialization and before dispatch.
+        const captureResponseParser = options.__metadata?.['captureResponseParser'];
+        if (typeof captureResponseParser === 'function') {
+            captureResponseParser(options, body);
+        }
+        // Choose the parser from the encoded payload. Opaque bodies retain the
+        // caller's parser choice; JSON and multipart fields reflect serialization.
+        if (options.__metadata?.['streamFromBody'] === true) {
+            if (body instanceof FormData) {
+                inputOptions.stream = options.stream = body.get('stream') === 'true';
+            }
+            else if (jsonSerialized &&
+                jsonRoot !== null &&
+                typeof jsonRoot === 'object' &&
+                !Array.isArray(jsonRoot) &&
+                !isRawJSON?.(jsonRoot)) {
+                // Observe the existing serializer without parsing a second object graph.
+                inputOptions.stream = options.stream = jsonStream;
+            }
+        }
         if (isStreamingBody) {
             inputOptions.__metadata = {
                 ...inputOptions.__metadata,
                 hasStreamingBody: true,
             };
             x509Authentication?.ownRequestBody(body, options.body);
+        }
+        // Retain encoding ownership on retries, but never transfer it to a replacement body.
+        let finalizedContentType;
+        const finalizedMultipart = options.__metadata?.['finalizedMultipart'];
+        if (typeof finalizedMultipart === 'object' &&
+            finalizedMultipart !== null &&
+            'body' in finalizedMultipart &&
+            'contentType' in finalizedMultipart) {
+            const { body: multipartBody, contentType } = finalizedMultipart;
+            if (multipartBody === body) {
+                if (typeof contentType === 'string') {
+                    finalizedContentType = contentType;
+                }
+                else if (contentType === null) {
+                    finalizedContentType = null;
+                }
+            }
         }
         const reqHeaders = await this.buildHeaders({
             options: inputOptions,
@@ -56891,6 +60086,11 @@ class OpenAI {
             x509Timeout: explicitTimeout ? options.timeout : undefined,
             x509Tenant,
         });
+        // Apply the encoding header after authentication has composed its request snapshot.
+        if (finalizedContentType === null)
+            reqHeaders.delete('content-type');
+        else if (finalizedContentType !== undefined)
+            reqHeaders.set('content-type', finalizedContentType);
         const req = {
             method,
             headers: reqHeaders,
@@ -57009,11 +60209,326 @@ class OpenAI {
         }
     }
 }
-_a = OpenAI, _OpenAI_encoder = new WeakMap(), _OpenAI_x509Authentication = new WeakMap(), _OpenAI_x509Credential = new WeakMap(), _OpenAI_x509Fetch = new WeakMap(), _OpenAI_explicitDataResidency = new WeakMap(), _OpenAI_responseAttempts = new WeakMap(), _OpenAI_instances = new WeakSet(), _OpenAI_baseURLOverridden = function _OpenAI_baseURLOverridden() {
+_a = OpenAI, _OpenAI_encoder = new WeakMap(), _OpenAI_x509Authentication = new WeakMap(), _OpenAI_x509Credential = new WeakMap(), _OpenAI_x509Fetch = new WeakMap(), _OpenAI_explicitDataResidency = new WeakMap(), _OpenAI_deferredTokenReadyAt = new WeakMap(), _OpenAI_responseAttempts = new WeakMap(), _OpenAI_instances = new WeakSet(), _OpenAI_baseURLOverridden = function _OpenAI_baseURLOverridden() {
     return (__classPrivateFieldGet(this, _OpenAI_explicitDataResidency, "f") ||
         this._provider !== undefined ||
         this.baseURL !== 'https://api.openai.com/v1');
+}, _OpenAI_normalizeRetries = function _OpenAI_normalizeRetries(value) {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 2;
+}, _OpenAI_isSensitiveLogKey = function _OpenAI_isSensitiveLogKey(key) {
+    const normalized = key.replace(/[^a-z0-9]/gi, '').toLowerCase();
+    if (/authorization|authentication|cookie|session|signature|assertion|connectionstring|devicecode|codeverifier|accountkey|mtlskey|proxyauth|^(?:auth|key|sig|sas|jwt|bearer|pfx|p12)$|(?:sid|token|secret|password|passwd|pwd|credential|passphrase|apikey|accesskey|privatekey|username)s?$/.test(normalized)) {
+        return true;
+    }
+    // Search the normalized alphanumeric key once per part, rather than retrying
+    // a greedy suffix search at every occurrence of a credential prefix.
+    const prefix = /api|access|secret|private|security|refresh|id|bearer|aws|azure|openai|admin|client|proxy|auth/.exec(normalized);
+    return (prefix !== null &&
+        /key|token|secret|password|passwd|pwd|credential|auth/.test(normalized.slice(prefix.index + prefix[0].length)));
+}, _OpenAI_sanitizeLogValue = function _OpenAI_sanitizeLogValue(value, seen) {
+    const maxDepth = 64;
+    const maxValues = 4096;
+    const redactString = (entry) => entry
+        // Leave the scheme outside the match: an optional scheme retries its
+        // entire tail at every letter in a long resource ID.
+        .replace(/(\/\/)([^/\s?#]*@)(?=[^/\s?#]+)/g, '$1[REDACTED]@')
+        .replace(/(^|[\s/])([^/\s]+)/g, (match, prefix, token) => {
+        // Scan each bare proxy token once. A slash only permits a later '(' or
+        // '=' boundary; otherwise the token must start the string or follow whitespace.
+        const start = prefix === '/' ? token.search(/[=(]/) + 1 : 0;
+        if (prefix === '/' && start === 0)
+            return match;
+        const colon = token.indexOf(':', start + 1);
+        let at = token.length - 2;
+        while (at >= 0 && (token[at] !== '@' || token[at + 1] === '@'))
+            at--;
+        return colon >= 0 && at > colon
+            ? `${prefix}${token.slice(0, start)}[REDACTED]${token.slice(at)}`
+            : match;
+    })
+        .replace(/(^|[\s,;])([a-z][a-z0-9_-]*)(\s*:\s*)([^\r\n,;]+)/gi, (match, prefix, key, separator) => __classPrivateFieldGet(this, _OpenAI_instances, "m", _OpenAI_isSensitiveLogKey).call(this, key) ? `${prefix}${key}${separator}[REDACTED]` : match)
+        .replace(/(^|[?&#;])([^=&;\s?#/]+)=([^&;\s#]+)/g, (match, separator, key) => {
+        let decoded = key;
+        try {
+            decoded = globalThis.decodeURIComponent(key);
+        }
+        catch { }
+        return __classPrivateFieldGet(this, _OpenAI_instances, "m", _OpenAI_isSensitiveLogKey).call(this, decoded) ? `${separator}${key}=[REDACTED]` : match;
+    });
+    const getLogString = (entry) => {
+        try {
+            return globalThis.String.prototype.valueOf.call(entry);
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const isSensitiveLogLabel = (entry) => {
+        const label = getLogString(entry);
+        if (label !== undefined)
+            return __classPrivateFieldGet(this, _OpenAI_instances, "m", _OpenAI_isSensitiveLogKey).call(this, label);
+        try {
+            return entry instanceof globalThis.String;
+        }
+        catch {
+            return true;
+        }
+    };
+    const pending = [];
+    const pendingMaps = [];
+    let sanitizedValue;
+    const getOwnLogDescriptor = (entry, key) => {
+        try {
+            return {
+                descriptor: globalThis.Object.getOwnPropertyDescriptor(entry, key),
+                failed: false,
+            };
+        }
+        catch {
+            return { descriptor: undefined, failed: true };
+        }
+    };
+    const enqueue = (entry, depth, assign) => {
+        if (depth > maxDepth || pending.length >= maxValues) {
+            assign('[REDACTED]');
+            return;
+        }
+        pending.push({ value: entry, depth, assign });
+    };
+    enqueue(value, 0, (entry) => {
+        sanitizedValue = entry;
+    });
+    for (let cursor = 0; cursor < pending.length; cursor += 1) {
+        const { value: current, depth, assign } = pending[cursor];
+        if (typeof current === 'string') {
+            assign(redactString(current));
+            continue;
+        }
+        // Functions can carry inspection hooks; symbols can expose secret descriptions.
+        if (typeof current === 'function' || typeof current === 'symbol') {
+            assign('[REDACTED]');
+            continue;
+        }
+        if (typeof current !== 'object' || current === null) {
+            assign(current);
+            continue;
+        }
+        const previous = seen.get(current);
+        if (previous !== undefined) {
+            assign(previous);
+            continue;
+        }
+        // Brand checks and native operations can throw for caller-provided proxies.
+        try {
+            const boxedString = getLogString(current);
+            if (boxedString !== undefined) {
+                const sanitized = new globalThis.String(redactString(boxedString));
+                seen.set(current, sanitized);
+                assign(sanitized);
+                continue;
+            }
+            // Proxies and counterfeit String objects cannot expose their native payload.
+            // Do not let their indexed characters bypass whole-string redaction.
+            if (current instanceof globalThis.String) {
+                seen.set(current, '[REDACTED]');
+                assign('[REDACTED]');
+                continue;
+            }
+            const RuntimeHeaders = globalThis.Headers;
+            if (typeof RuntimeHeaders === 'function' && current instanceof RuntimeHeaders) {
+                const sanitized = new RuntimeHeaders();
+                seen.set(current, sanitized);
+                assign(sanitized);
+                RuntimeHeaders.prototype.forEach.call(current, (entry, key) => {
+                    sanitized.set(key, __classPrivateFieldGet(this, _OpenAI_instances, "m", _OpenAI_isSensitiveLogKey).call(this, key) ? '[REDACTED]' : redactString(entry));
+                });
+                continue;
+            }
+            if (current instanceof URL) {
+                const sanitized = new URL(URL.prototype.toString.call(current));
+                seen.set(current, sanitized);
+                assign(sanitized);
+                if (sanitized.username)
+                    sanitized.username = '[REDACTED]';
+                if (sanitized.password)
+                    sanitized.password = '[REDACTED]';
+                for (const [key] of sanitized.searchParams) {
+                    if (__classPrivateFieldGet(this, _OpenAI_instances, "m", _OpenAI_isSensitiveLogKey).call(this, key))
+                        sanitized.searchParams.set(key, '[REDACTED]');
+                }
+                if (sanitized.hash)
+                    sanitized.hash = redactString(sanitized.hash);
+                continue;
+            }
+            if (Array.isArray(current)) {
+                const lengthDescriptor = getOwnLogDescriptor(current, 'length');
+                if (lengthDescriptor.failed ||
+                    !lengthDescriptor.descriptor ||
+                    !('value' in lengthDescriptor.descriptor) ||
+                    typeof lengthDescriptor.descriptor.value !== 'number') {
+                    seen.set(current, '[REDACTED]');
+                    assign('[REDACTED]');
+                    continue;
+                }
+                const sanitized = [];
+                seen.set(current, sanitized);
+                assign(sanitized);
+                const limit = Math.min(lengthDescriptor.descriptor.value, maxValues);
+                const firstDescriptor = getOwnLogDescriptor(current, '0');
+                const firstKey = !firstDescriptor.failed && firstDescriptor.descriptor && 'value' in firstDescriptor.descriptor
+                    ? firstDescriptor.descriptor.value
+                    : undefined;
+                for (let index = 0; index < limit; index += 1) {
+                    const property = index === 0 ? firstDescriptor : getOwnLogDescriptor(current, `${index}`);
+                    if (property.failed) {
+                        sanitized[index] = '[REDACTED]';
+                        continue;
+                    }
+                    const descriptor = property.descriptor;
+                    if (!descriptor?.enumerable)
+                        continue;
+                    if (index === 1 &&
+                        (firstDescriptor.failed ||
+                            (firstDescriptor.descriptor && !('value' in firstDescriptor.descriptor)) ||
+                            isSensitiveLogLabel(firstKey))) {
+                        sanitized[index] = '[REDACTED]';
+                        continue;
+                    }
+                    if (!('value' in descriptor)) {
+                        sanitized[index] = '[REDACTED]';
+                        continue;
+                    }
+                    enqueue(descriptor.value, depth + 1, (entry) => {
+                        sanitized[index] = entry;
+                    });
+                }
+                sanitized.length = limit;
+                if (lengthDescriptor.descriptor.value > limit)
+                    sanitized[limit] = '[REDACTED]';
+                continue;
+            }
+            if (current instanceof globalThis.Map) {
+                const sanitized = new globalThis.Map();
+                const entries = [];
+                pendingMaps.push({ map: sanitized, entries });
+                seen.set(current, sanitized);
+                assign(sanitized);
+                globalThis.Map.prototype.forEach.call(current, (entry, key) => {
+                    const pair = ['[REDACTED]', '[REDACTED]'];
+                    entries.push(pair);
+                    enqueue(key, depth + 1, (safeKey) => {
+                        // Unsupported values must not expose the original object as a key.
+                        if (typeof safeKey !== 'function' &&
+                            typeof safeKey !== 'symbol' &&
+                            !(typeof key === 'object' && key !== null && safeKey === key)) {
+                            pair[0] = safeKey;
+                        }
+                    });
+                    if (isSensitiveLogLabel(key)) {
+                        return;
+                    }
+                    enqueue(entry, depth + 1, (safeEntry) => {
+                        pair[1] = safeEntry;
+                    });
+                });
+                continue;
+            }
+            if (current instanceof globalThis.Set) {
+                const sanitized = new globalThis.Set();
+                seen.set(current, sanitized);
+                assign(sanitized);
+                globalThis.Set.prototype.forEach.call(current, (entry) => {
+                    enqueue(entry, depth + 1, (safeEntry) => {
+                        sanitized.add(safeEntry);
+                    });
+                });
+                continue;
+            }
+            if (current instanceof globalThis.Date) {
+                assign(new globalThis.Date(globalThis.Date.prototype.getTime.call(current)));
+                continue;
+            }
+            const RuntimeReadableStream = globalThis.ReadableStream;
+            if ((typeof RuntimeReadableStream === 'function' && current instanceof RuntimeReadableStream) ||
+                current instanceof globalThis.ArrayBuffer ||
+                globalThis.ArrayBuffer.isView(current)) {
+                // Opaque payloads may carry credentials or custom inspection hooks.
+                // Redact their log representation without reading or consuming them.
+                seen.set(current, '[REDACTED]');
+                assign('[REDACTED]');
+                continue;
+            }
+            let keys;
+            try {
+                keys = globalThis.Reflect.ownKeys(current);
+            }
+            catch {
+                seen.set(current, '[REDACTED]');
+                assign('[REDACTED]');
+                continue;
+            }
+            const sanitized = {};
+            seen.set(current, sanitized);
+            assign(sanitized);
+            for (const key of keys) {
+                if (typeof key !== 'string')
+                    continue;
+                const property = getOwnLogDescriptor(current, key);
+                if (property.failed) {
+                    sanitized[key] = '[REDACTED]';
+                    continue;
+                }
+                const descriptor = property.descriptor;
+                if (!descriptor?.enumerable)
+                    continue;
+                if (__classPrivateFieldGet(this, _OpenAI_instances, "m", _OpenAI_isSensitiveLogKey).call(this, key)) {
+                    sanitized[key] = '[REDACTED]';
+                    continue;
+                }
+                if (!('value' in descriptor)) {
+                    sanitized[key] = '[REDACTED]';
+                    continue;
+                }
+                enqueue(descriptor.value, depth + 1, (safeEntry) => {
+                    sanitized[key] = safeEntry;
+                });
+            }
+        }
+        catch {
+            seen.set(current, '[REDACTED]');
+            assign('[REDACTED]');
+        }
+    }
+    // Populate in input order after both keys and values have been sanitized.
+    // Budget fallbacks can assign immediately while earlier entries are queued.
+    for (const { map, entries } of pendingMaps) {
+        for (const [key, entry] of entries)
+            map.set(key, entry);
+    }
+    return sanitizedValue;
+}, _OpenAI_sanitizeLogger = function _OpenAI_sanitizeLogger(logger) {
+    if (__classPrivateFieldGet(_a, _a, "f", _OpenAI_sanitizedLoggers).has(logger))
+        return logger;
+    const sanitized = new globalThis.Proxy(Object.create(null), {
+        get: (_facade, property) => {
+            const value = globalThis.Reflect.get(logger, property, logger);
+            if (typeof value !== 'function')
+                return value;
+            if (typeof property !== 'string' ||
+                !['debug', 'info', 'warn', 'error', 'trace', 'log'].includes(property)) {
+                return value.bind(logger);
+            }
+            return (...args) => {
+                const seen = new WeakMap();
+                return globalThis.Reflect.apply(value, logger, args.map((entry) => __classPrivateFieldGet(this, _OpenAI_instances, "m", _OpenAI_sanitizeLogValue).call(this, entry, seen)));
+            };
+        },
+        set: (_facade, property, value) => globalThis.Reflect.set(logger, property, value, logger),
+    });
+    __classPrivateFieldGet(_a, _a, "f", _OpenAI_sanitizedLoggers).add(sanitized);
+    return sanitized;
 };
+_OpenAI_sanitizedLoggers = { value: new globalThis.WeakSet() };
 OpenAI.OpenAI = _a;
 OpenAI.DEFAULT_TIMEOUT = 600000; // 10 minutes
 OpenAI.OpenAIError = OpenAIError;
@@ -57032,6 +60547,7 @@ OpenAI.UnprocessableEntityError = UnprocessableEntityError;
 OpenAI.InvalidWebhookSignatureError = InvalidWebhookSignatureError;
 OpenAI.toFile = toFile;
 OpenAI.toStreamingFile = toStreamingFile;
+OpenAI.Decisions = Decisions;
 OpenAI.Completions = Completions;
 OpenAI.Chat = Chat;
 OpenAI.Embeddings = Embeddings;
@@ -57106,6 +60622,81 @@ function isUndiciDispatcherVersionMismatchError(error) {
         current = err.cause;
     }
     return false;
+}
+function notifyObserver(callback, event) {
+    if (!callback)
+        return;
+    try {
+        // Observe rejected promises without waiting for telemetry or changing the call's result.
+        void Promise.resolve(callback(Object.freeze(event))).catch(() => { });
+    }
+    catch {
+        // Observers may also throw synchronously.
+    }
+}
+// Per logical call, never stored on reusable request options or sent over the wire.
+class CallObserver {
+    constructor(started, onRetry, onCallFinished) {
+        this.callId = uuid4();
+        this.attemptsSent = 0;
+        this.totalWaitMs = 0;
+        this.status = null;
+        this.requestId = null;
+        this.finished = false;
+        this.stopReason = 'error';
+        this.started = started;
+        this.onRetry = onRetry;
+        this.onCallFinished = onCallFinished;
+    }
+    sent() {
+        this.attemptsSent++;
+        this.status = null;
+        this.requestId = null;
+    }
+    received(response) {
+        this.status = response.status;
+        this.requestId = response.headers.get('x-request-id');
+    }
+    scheduled(reason, remainingSends, serverDelayMs, plannedDelayMs, delaySource) {
+        if (this.finished || !this.onRetry)
+            return;
+        notifyObserver(this.onRetry, {
+            callId: this.callId,
+            attempt: this.attemptsSent,
+            nextAttempt: this.attemptsSent + 1,
+            maxAttempts: this.attemptsSent + remainingSends,
+            reason,
+            status: this.status,
+            requestId: this.requestId,
+            serverDelayMs: serverDelayMs !== undefined && Number.isFinite(serverDelayMs) ? serverDelayMs : null,
+            plannedDelayMs,
+            delaySource,
+        });
+    }
+    waited(started) {
+        this.totalWaitMs += performance.now() - started;
+    }
+    failed(error) {
+        this.finish(error instanceof APIUserAbortError ? 'cancelled' : 'error');
+    }
+    finish(outcome) {
+        if (this.finished)
+            return;
+        this.finished = true;
+        if (!this.onCallFinished)
+            return;
+        notifyObserver(this.onCallFinished, {
+            callId: this.callId,
+            outcome,
+            stopReason: outcome === 'error' ? this.stopReason : outcome,
+            attemptsSent: this.attemptsSent,
+            retriesSent: Math.max(0, this.attemptsSent - 1),
+            status: this.status,
+            requestId: this.requestId,
+            totalWaitMs: this.totalWaitMs,
+            elapsedMs: performance.now() - this.started,
+        });
+    }
 }
 
 let globalDryRun = false;
@@ -57799,7 +61390,7 @@ async function fetchGhcrDigest(repo, tag) {
     return digest;
 }
 
-/*! js-yaml 5.4.2 https://github.com/nodeca/js-yaml @license MIT */
+/*! js-yaml 5.6.1 https://github.com/nodeca/js-yaml @license MIT */
 //#region src/tag.ts
 /**
 * Returned by a scalar resolver when the source does not match its tag.
@@ -57820,6 +61411,7 @@ function defineScalarTag(tagName, options) {
 		matchByTagPrefix: options.matchByTagPrefix ?? false,
 		implicitFirstChars: options.implicitFirstChars ?? null,
 		resolve: options.resolve,
+		checkPattern: options.checkPattern ?? ((source) => options.resolve(source, false, tagName) !== NOT_RESOLVED),
 		identify: options.identify,
 		represent: options.represent ?? ((data) => String(data)),
 		representTagName: options.representTagName ?? (() => tagName)
@@ -58052,10 +61644,13 @@ function parseYamlInteger$2(source) {
 	if (value.startsWith("0x")) return sign * parseInt(value.slice(2), 16);
 	return sign * parseInt(value, 10);
 }
+function checkYamlInteger$2(source) {
+	return YAML_INTEGER_IMPLICIT_PATTERN$1.test(source);
+}
 function resolveYamlInteger$2(source, isExplicit) {
 	if (isExplicit) {
 		if (!YAML_INTEGER_EXPLICIT_PATTERN$1.test(source)) return NOT_RESOLVED;
-	} else if (!YAML_INTEGER_IMPLICIT_PATTERN$1.test(source)) return NOT_RESOLVED;
+	} else if (!checkYamlInteger$2(source)) return NOT_RESOLVED;
 	const result = parseYamlInteger$2(source);
 	return Number.isFinite(result) ? result : NOT_RESOLVED;
 }
@@ -58068,6 +61663,7 @@ var intCoreTag = defineScalarTag("tag:yaml.org,2002:int", {
 		..."0123456789"
 	],
 	resolve: resolveYamlInteger$2,
+	checkPattern: checkYamlInteger$2,
 	identify: (object) => Number.isInteger(object) && !Object.is(object, -0) && object.toString(10).indexOf("e") < 0,
 	represent: (object) => object.toString(10)
 });
@@ -58087,10 +61683,13 @@ function parseYamlInteger$1(source) {
 	if (value.startsWith("0x")) return sign * parseInt(value.slice(2), 16);
 	return sign * parseInt(value, 10);
 }
+function checkYamlInteger$1(source) {
+	return YAML_INTEGER_IMPLICIT_PATTERN.test(source);
+}
 function resolveYamlInteger$1(source, isExplicit) {
 	if (isExplicit) {
 		if (!YAML_INTEGER_EXPLICIT_PATTERN.test(source)) return NOT_RESOLVED;
-	} else if (!YAML_INTEGER_IMPLICIT_PATTERN.test(source)) return NOT_RESOLVED;
+	} else if (!checkYamlInteger$1(source)) return NOT_RESOLVED;
 	const result = parseYamlInteger$1(source);
 	return Number.isFinite(result) ? result : NOT_RESOLVED;
 }
@@ -58099,6 +61698,7 @@ var intJsonTag = defineScalarTag("tag:yaml.org,2002:int", {
 	implicit: true,
 	implicitFirstChars: ["-", ..."0123456789"],
 	resolve: resolveYamlInteger$1,
+	checkPattern: checkYamlInteger$1,
 	identify: (object) => Number.isInteger(object) && !Object.is(object, -0) && object.toString(10).indexOf("e") < 0,
 	represent: (object) => object.toString(10)
 });
@@ -58122,8 +61722,11 @@ function parseYamlInteger(source) {
 	if (value !== "0" && value[0] === "0") return sign * parseInt(value, 8);
 	return sign * parseInt(value, 10);
 }
+function checkYamlInteger(source) {
+	return YAML_INTEGER_PATTERN.test(source);
+}
 function resolveYamlInteger(source) {
-	if (!YAML_INTEGER_PATTERN.test(source)) return NOT_RESOLVED;
+	if (!checkYamlInteger(source)) return NOT_RESOLVED;
 	const result = parseYamlInteger(source);
 	return Number.isFinite(result) ? result : NOT_RESOLVED;
 }
@@ -58136,6 +61739,7 @@ var intYaml11Tag = defineScalarTag("tag:yaml.org,2002:int", {
 		..."0123456789"
 	],
 	resolve: resolveYamlInteger,
+	checkPattern: checkYamlInteger,
 	identify: (object) => Number.isInteger(object) && !Object.is(object, -0) && object.toString(10).indexOf("e") < 0,
 	represent: (object) => object.toString(10)
 });
@@ -58143,8 +61747,11 @@ var intYaml11Tag = defineScalarTag("tag:yaml.org,2002:int", {
 //#region src/tag/scalar/float_core.ts
 var YAML_FLOAT_PATTERN$1 = /* @__PURE__ */ new RegExp("^(?:[-+]?[0-9]+(?:\\.[0-9]*)?(?:[eE][-+]?[0-9]+)?|[-+]?\\.[0-9]+(?:[eE][-+]?[0-9]+)?|[-+]?\\.(?:inf|Inf|INF)|\\.(?:nan|NaN|NAN))$");
 var YAML_FLOAT_SPECIAL_PATTERN$1 = /* @__PURE__ */ new RegExp("^(?:[-+]?\\.(?:inf|Inf|INF)|\\.(?:nan|NaN|NAN))$");
+function checkYamlFloat$2(source) {
+	return YAML_FLOAT_PATTERN$1.test(source);
+}
 function resolveYamlFloat$2(source) {
-	if (!YAML_FLOAT_PATTERN$1.test(source)) return NOT_RESOLVED;
+	if (!checkYamlFloat$2(source)) return NOT_RESOLVED;
 	let value = source.toLowerCase();
 	const sign = value[0] === "-" ? -1 : 1;
 	if ("+-".includes(value[0])) value = value.slice(1);
@@ -58172,6 +61779,7 @@ var floatCoreTag = defineScalarTag("tag:yaml.org,2002:float", {
 		..."0123456789"
 	],
 	resolve: resolveYamlFloat$2,
+	checkPattern: checkYamlFloat$2,
 	identify: (object) => typeof object === "number" && (!Number.isInteger(object) || Object.is(object, -0) || object.toString(10).indexOf("e") >= 0),
 	represent: representYamlFloat$2
 });
@@ -58179,6 +61787,9 @@ var floatCoreTag = defineScalarTag("tag:yaml.org,2002:float", {
 //#region src/tag/scalar/float_json.ts
 var YAML_FLOAT_IMPLICIT_PATTERN = /* @__PURE__ */ new RegExp("^-?(?:0|[1-9][0-9]*)(?:\\.[0-9]*)?(?:[eE][-+]?[0-9]+)?$");
 var YAML_FLOAT_EXPLICIT_PATTERN = /* @__PURE__ */ new RegExp("^(?:[-+]?[0-9]+(?:\\.[0-9]*)?(?:[eE][-+]?[0-9]+)?|[-+]?\\.[0-9]+(?:[eE][-+]?[0-9]+)?|[-+]?\\.(?:inf|Inf|INF)|\\.(?:nan|NaN|NAN))$");
+function checkYamlFloat$1(source) {
+	return YAML_FLOAT_IMPLICIT_PATTERN.test(source);
+}
 function resolveYamlFloat$1(source, isExplicit) {
 	if (isExplicit) {
 		if (!YAML_FLOAT_EXPLICIT_PATTERN.test(source)) return NOT_RESOLVED;
@@ -58190,7 +61801,7 @@ function resolveYamlFloat$1(source, isExplicit) {
 		const result = sign * parseFloat(value);
 		return Number.isFinite(result) ? result : NOT_RESOLVED;
 	}
-	if (!YAML_FLOAT_IMPLICIT_PATTERN.test(source)) return NOT_RESOLVED;
+	if (!checkYamlFloat$1(source)) return NOT_RESOLVED;
 	const result = Number(source);
 	if (Number.isFinite(result)) return result;
 	return NOT_RESOLVED;
@@ -58208,6 +61819,7 @@ var floatJsonTag = defineScalarTag("tag:yaml.org,2002:float", {
 	implicit: true,
 	implicitFirstChars: ["-", ..."0123456789"],
 	resolve: resolveYamlFloat$1,
+	checkPattern: checkYamlFloat$1,
 	identify: (object) => typeof object === "number" && (!Number.isInteger(object) || Object.is(object, -0) || object.toString(10).indexOf("e") >= 0),
 	represent: representYamlFloat$1
 });
@@ -58215,8 +61827,11 @@ var floatJsonTag = defineScalarTag("tag:yaml.org,2002:float", {
 //#region src/tag/scalar/float_yaml11.ts
 var YAML_FLOAT_PATTERN = /* @__PURE__ */ new RegExp("^(?:[-+]?(?:(?:[0-9][0-9_]*)?\\.[0-9_]*)(?:[eE][-+][0-9]+)?|[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+\\.[0-9_]*|[-+]?\\.(?:inf|Inf|INF)|\\.(?:nan|NaN|NAN))$");
 var YAML_FLOAT_SPECIAL_PATTERN = /* @__PURE__ */ new RegExp("^(?:[-+]?\\.(?:inf|Inf|INF)|\\.(?:nan|NaN|NAN))$");
+function checkYamlFloat(source) {
+	return YAML_FLOAT_PATTERN.test(source);
+}
 function resolveYamlFloat(source) {
-	if (!YAML_FLOAT_PATTERN.test(source)) return NOT_RESOLVED;
+	if (!checkYamlFloat(source)) return NOT_RESOLVED;
 	let value = source.toLowerCase().replace(/_/g, "");
 	const sign = value[0] === "-" ? -1 : 1;
 	if ("+-".includes(value[0])) value = value.slice(1);
@@ -58248,6 +61863,7 @@ var floatYaml11Tag = defineScalarTag("tag:yaml.org,2002:float", {
 		..."0123456789"
 	],
 	resolve: resolveYamlFloat,
+	checkPattern: checkYamlFloat,
 	identify: (object) => typeof object === "number" && (!Number.isInteger(object) || Object.is(object, -0) || object.toString(10).indexOf("e") >= 0),
 	represent: representYamlFloat
 });
@@ -58303,6 +61919,9 @@ function makeUtcDate(year, month, day, hour = 0, minute = 0, second = 0, fractio
 	date.setUTCFullYear(year, month, day);
 	return date;
 }
+function checkYamlTimestamp(source) {
+	return YAML_DATE_REGEXP.test(source) || YAML_TIMESTAMP_REGEXP.test(source);
+}
 function resolveYamlTimestamp(source) {
 	let match = YAML_DATE_REGEXP.exec(source);
 	if (match === null) match = YAML_TIMESTAMP_REGEXP.exec(source);
@@ -58345,7 +61964,12 @@ var timestampTag = defineScalarTag("tag:yaml.org,2002:timestamp", {
 	implicit: true,
 	implicitFirstChars: [..."0123456789"],
 	resolve: resolveYamlTimestamp,
-	identify: (object) => object instanceof Date,
+	checkPattern: checkYamlTimestamp,
+	identify: (object) => {
+		if (!(object instanceof Date)) return false;
+		const year = object.getUTCFullYear();
+		return year >= 0 && year <= 9999;
+	},
 	represent: (object) => object.toISOString()
 });
 //#endregion
@@ -58625,10 +62249,8 @@ var Schema = class Schema {
 					if (tag.matchByTagPrefix) prefix.sequence.push(tag);
 					else exact.sequence[tag.tagName] = tag;
 					break;
-				case "mapping":
-					if (tag.matchByTagPrefix) prefix.mapping.push(tag);
-					else exact.mapping[tag.tagName] = tag;
-					break;
+				case "mapping": if (tag.matchByTagPrefix) prefix.mapping.push(tag);
+				else exact.mapping[tag.tagName] = tag;
 			}
 		}
 		const implicitScalarAnyFirstChar = implicitScalarTags.filter((tag) => tag.implicitFirstChars === null);
@@ -58681,6 +62303,12 @@ var Schema = class Schema {
 			value: tag.resolve(source, false, tag.tagName),
 			tag
 		};
+	}
+	/** @internal */
+	checkImplicitScalarTag(source) {
+		const candidates = this.implicitScalarByFirstChar.get(source.charAt(0)) ?? this.implicitScalarAnyFirstChar;
+		for (const tag of candidates) if (tag.checkPattern(source)) return tag;
+		return this.defaultScalarTag;
 	}
 	/**
 	* Creates a new schema with the specified tags added. If a tag already
@@ -58772,24 +62400,18 @@ var YAML11_SCHEMA = new Schema([
 * variants from YAML 1.1 and YAML 1.2 so strings matching any of them are
 * quoted. This makes the generated YAML more compatible with other parsers.
 *
-* The schema is based on YAML 1.1, but extends `!!int` and `!!float` to accept
-* both YAML 1.1 and Core Schema forms, since Core Schema supports some forms
-* that YAML 1.1 does not.
+* The schema is based on YAML 1.1, but extends `!!int` and `!!float` patterns
+* with Core Schema forms, since Core Schema supports some forms that YAML 1.1
+* does not.
 *
 * @category Schemas
 */
 YAML11_SCHEMA.withTags({
 	...intYaml11Tag,
-	resolve: (source, isExplicit, tagName) => {
-		const result = intYaml11Tag.resolve(source, isExplicit, tagName);
-		return result === NOT_RESOLVED ? intCoreTag.resolve(source, isExplicit, tagName) : result;
-	}
+	checkPattern: (source) => intYaml11Tag.checkPattern(source) || intCoreTag.checkPattern(source)
 }, {
 	...floatYaml11Tag,
-	resolve: (source, isExplicit, tagName) => {
-		const result = floatYaml11Tag.resolve(source, isExplicit, tagName);
-		return result === NOT_RESOLVED ? floatCoreTag.resolve(source, isExplicit, tagName) : result;
-	}
+	checkPattern: (source) => floatYaml11Tag.checkPattern(source) || floatCoreTag.checkPattern(source)
 });
 //#endregion
 //#region src/tag/mapping/real_map.ts
@@ -58841,22 +62463,42 @@ defineMappingTag("tag:yaml.org,2002:map", {
 });
 //#endregion
 //#region src/tag/mapping/legacy_map.ts
+var MAX_SEQ_KEY_ITEMS = 20;
+var MAX_SEQ_KEY_LENGTH = 256;
 function normalizeKey(key) {
 	if (Array.isArray(key)) {
-		const array = Array.prototype.slice.call(key);
-		for (let index = 0; index < array.length; index++) {
-			if (Array.isArray(array[index])) return null;
-			if (typeof array[index] === "object" && Object.prototype.toString.call(array[index]) === "[object Object]") array[index] = "[object Object]";
+		let result = "";
+		for (let index = 0; index < key.length; index++) {
+			if (index === MAX_SEQ_KEY_ITEMS || result.length === MAX_SEQ_KEY_LENGTH) return result + "...";
+			let item = key[index];
+			if (Array.isArray(item)) return null;
+			if (index > 0) result += ",";
+			const remaining = MAX_SEQ_KEY_LENGTH - result.length;
+			if (item === null || item === void 0) item = "";
+			else if (typeof item === "object") {
+				const cls = Object.prototype.toString.call(item);
+				if (cls === "[object Object]") item = "[object Object]";
+				else if (cls === "[object Uint8Array]") item = "[Binary]";
+			}
+			const part = String(item);
+			if (part.length > remaining) return result + part.slice(0, remaining) + "...";
+			result += part;
 		}
-		return String(array);
+		return result;
 	}
-	if (typeof key === "object" && Object.prototype.toString.call(key) === "[object Object]") return "[object Object]";
+	if (typeof key === "object" && key !== null) {
+		const cls = Object.prototype.toString.call(key);
+		if (cls === "[object Object]") return "[object Object]";
+		if (cls === "[object Uint8Array]") return null;
+	}
 	return String(key);
 }
 /**
-* This implementation exists solely to reproduce v4 behavior exactly. Its use
-* is strongly discouraged. If complex or non-string keys are needed, use
-* {@link realMapTag} instead.
+* This implementation preserves v4-style key coercion, but truncates sequence
+* keys after 20 elements or 256 characters, appending `...` when truncated.
+* Binary keys are rejected; binary elements of sequence keys become `[Binary]`.
+* Its use is strongly discouraged. If complex or non-string keys are needed,
+* use {@link realMapTag} instead.
 *
 * @category Tags
 */
@@ -58870,7 +62512,7 @@ defineMappingTag("tag:yaml.org,2002:map", {
 	},
 	addPair: (container, key, value) => {
 		const normalizedKey = normalizeKey(key);
-		if (normalizedKey === null) return "nested arrays are not supported inside keys";
+		if (normalizedKey === null) return Array.isArray(key) ? "nested arrays are not supported inside keys" : "binary keys are not supported";
 		if (normalizedKey === "__proto__") Object.defineProperty(container, normalizedKey, {
 			value,
 			enumerable: true,
@@ -59216,16 +62858,17 @@ function getBlockValue(input, start, end, indent, chomping, folded) {
 		}
 		const content = line.slice(textIndent);
 		const first = content.charCodeAt(0);
-		if (folded) if (first === 32 || first === 9) {
-			atMoreIndented = true;
-			result += "\n".repeat(didReadContent ? 1 + emptyLines : emptyLines);
-		} else if (atMoreIndented) {
-			atMoreIndented = false;
-			result += "\n".repeat(emptyLines + 1);
-		} else if (emptyLines === 0) {
-			if (didReadContent) result += " ";
-		} else result += "\n".repeat(emptyLines);
-		else result += "\n".repeat(didReadContent ? 1 + emptyLines : emptyLines);
+		if (folded) {
+			if (first === 32 || first === 9) {
+				atMoreIndented = true;
+				result += "\n".repeat(didReadContent ? 1 + emptyLines : emptyLines);
+			} else if (atMoreIndented) {
+				atMoreIndented = false;
+				result += "\n".repeat(emptyLines + 1);
+			} else if (emptyLines === 0) {
+				if (didReadContent) result += " ";
+			} else result += "\n".repeat(emptyLines);
+		} else result += "\n".repeat(didReadContent ? 1 + emptyLines : emptyLines);
 		result += content;
 		didReadContent = true;
 		emptyLines = 0;
@@ -59259,12 +62902,37 @@ var DEFAULT_TAG_HANDLERS = Object.assign(Object.create(null), {
 	"!": "!",
 	"!!": "tag:yaml.org,2002:"
 });
+function tagPercentDecode(source) {
+	let result = "";
+	let index = 0;
+	while (index < source.length) {
+		if (source.charCodeAt(index) !== 37) {
+			result += source[index++];
+			continue;
+		}
+		let ch = parseInt(source.slice(index + 1, index + 3), 16);
+		index += 3;
+		if (ch >= 192) {
+			let remaining = ch < 224 ? 1 : ch < 240 ? 2 : 3;
+			ch &= (1 << 6 - remaining) - 1;
+			while (remaining-- > 0) {
+				ch = ch << 6 | parseInt(source.slice(index + 1, index + 3), 16) & 63;
+				index += 3;
+			}
+		}
+		if (ch < 65536) result += String.fromCharCode(ch);
+		else {
+			ch -= 65536;
+			result += String.fromCharCode(55296 | ch >> 10, 56320 | ch & 1023);
+		}
+	}
+	return result;
+}
 function tagNameFull(rawTag, tagHandlers) {
-	if (rawTag.startsWith("!<") && rawTag.endsWith(">")) return decodeURIComponent(rawTag.slice(2, -1));
+	if (rawTag.startsWith("!<") && rawTag.endsWith(">")) return tagPercentDecode(rawTag.slice(2, -1));
 	const handleEnd = rawTag.indexOf("!", 1);
 	const handle = handleEnd === -1 ? "!" : rawTag.slice(0, handleEnd + 1);
-	const prefix = tagHandlers?.[handle] ?? DEFAULT_TAG_HANDLERS[handle] ?? handle;
-	return decodeURIComponent(prefix) + decodeURIComponent(rawTag.slice(handle.length));
+	return tagPercentDecode(tagHandlers?.[handle] ?? DEFAULT_TAG_HANDLERS[handle] ?? handle) + tagPercentDecode(rawTag.slice(handle.length));
 }
 //#endregion
 //#region src/parser/constructor.ts
@@ -59737,7 +63405,11 @@ function skipUntilLineEnd(state) {
 	while (ch !== 0 && !isEol(ch)) ch = state.input.charCodeAt(++state.position);
 }
 function checkPrintable(state, start, end) {
-	if (PATTERN_NON_PRINTABLE.test(state.input.slice(start, end))) throwError(state, "the stream contains non-printable characters");
+	const match = PATTERN_NON_PRINTABLE.exec(state.input.slice(start, end));
+	if (match !== null) {
+		state.position = start + match.index + match[0].length - 1;
+		throwError(state, "the stream contains non-printable characters");
+	}
 }
 function readTagProperty(state, props, inFlow) {
 	if (state.input.charCodeAt(state.position) !== 33) return false;
@@ -59764,12 +63436,14 @@ function readTagProperty(state, props, inFlow) {
 		state.position++;
 	} else {
 		while (ch !== 0 && !isWsOrEol(ch) && !(inFlow && isFlowIndicator(ch))) {
-			if (ch === 33) if (!isNamed) {
-				tagHandle = state.input.slice(suffixStart - 1, state.position + 1);
-				if (!PATTERN_TAG_HANDLE.test(tagHandle)) throwError(state, "named tag handle cannot contain such characters");
-				isNamed = true;
-				suffixStart = state.position + 1;
-			} else throwError(state, "tag suffix cannot contain exclamation marks");
+			if (ch === 33) {
+				if (!isNamed) {
+					tagHandle = state.input.slice(suffixStart - 1, state.position + 1);
+					if (!PATTERN_TAG_HANDLE.test(tagHandle)) throwError(state, "named tag handle cannot contain such characters");
+					isNamed = true;
+					suffixStart = state.position + 1;
+				} else throwError(state, "tag suffix cannot contain exclamation marks");
+			}
 			ch = state.input.charCodeAt(++state.position);
 		}
 		tagName = state.input.slice(suffixStart, state.position);
@@ -59848,15 +63522,23 @@ function readDoubleQuotedScalar(state, nodeIndent, props) {
 		}
 		if (ch === 92) {
 			simple = false;
+			const escapeStart = state.position;
 			const escaped = state.input.charCodeAt(++state.position);
 			if (isEol(escaped)) readFlowScalarBreak(state, nodeIndent);
 			else if (isSimpleEscape(escaped)) state.position++;
 			else {
 				let hexLength = escapedHexLen(escaped);
+				let codePoint = 0;
 				if (hexLength === 0) throwError(state, "unknown escape sequence");
 				while (hexLength-- > 0) {
 					state.position++;
-					if (fromHexCode(state.input.charCodeAt(state.position)) < 0) throwError(state, "expected hexadecimal character");
+					const digit = fromHexCode(state.input.charCodeAt(state.position));
+					if (digit < 0) throwError(state, "expected hexadecimal character");
+					codePoint = codePoint * 16 + digit;
+				}
+				if (codePoint > 1114111) {
+					state.position = escapeStart;
+					throwError(state, "expected a valid Unicode code point");
 				}
 				state.position++;
 			}
@@ -59922,7 +63604,7 @@ function readBlockScalar(state, parentIndent, props) {
 				state.position = linePosition + column;
 				throwError(state, "tab characters must not be used in indentation");
 			}
-			if (column < maxLeadingIndent) {
+			if (column >= parentIndent && column < maxLeadingIndent) {
 				state.position = linePosition + column;
 				throwError(state, "bad indentation of a mapping entry");
 			}
@@ -59953,7 +63635,7 @@ function readBlockScalar(state, parentIndent, props) {
 function canStartPlainScalar(state, nodeContext) {
 	const ch = state.input.charCodeAt(state.position);
 	const inFlow = nodeContext === CONTEXT_FLOW_IN;
-	if (ch === 0 || isWsOrEol(ch) || ch === 35 || ch === 38 || ch === 42 || ch === 33 || ch === 124 || ch === 62 || ch === 39 || ch === 34 || ch === 37 || ch === 64 || ch === 96 || inFlow && isFlowIndicator(ch)) return false;
+	if (ch === 0 || isWsOrEol(ch) || ch === 35 || ch === 38 || ch === 42 || ch === 33 || ch === 124 || ch === 62 || ch === 39 || ch === 34 || ch === 37 || ch === 64 || ch === 96 || isFlowIndicator(ch)) return false;
 	if (ch === 63 || ch === 45) {
 		const following = state.input.charCodeAt(state.position + 1);
 		if (isWsOrEolOrEnd(following) || inFlow && isFlowIndicator(following)) return false;
@@ -60132,13 +63814,16 @@ function readBlockMapping(state, nodeIndent, flowIndent, props) {
 					ch = state.input.charCodeAt(++state.position);
 					if (!isWsOrEolOrEnd(ch)) throwError(state, "a whitespace character is expected after the key-value separator within a block mapping");
 					if (!mappingOpened) {
-						restoreState(state, beforeKey);
-						addMappingEvent(state, beforeKey.position, props.anchorStart, props.anchorEnd, props.tagStart, props.tagEnd, COLLECTION_STYLE.BLOCK);
+						state.events.splice(beforeKey.eventsLength, 0, {
+							type: EVENT_ID.MAPPING,
+							start: beforeKey.position,
+							anchorStart: props.anchorStart,
+							anchorEnd: props.anchorEnd,
+							tagStart: props.tagStart,
+							tagEnd: props.tagEnd,
+							style: COLLECTION_STYLE.BLOCK
+						});
 						mappingOpened = true;
-						parseNode(state, flowIndent, CONTEXT_FLOW_OUT, false, true);
-						ch = state.input.charCodeAt(state.position);
-						while (isWhiteSpace(ch)) ch = state.input.charCodeAt(++state.position);
-						state.position++;
 					}
 					detected = true;
 					atExplicitKey = false;
@@ -60196,9 +63881,9 @@ function parseNode(state, parentIndent, nodeContext, allowToSeek, allowCompact, 
 	}
 	if (indentStatus === 1) while (true) {
 		const ch = state.input.charCodeAt(state.position);
-		const propertyState = snapshotState(state);
-		if (atNewLine && indentStatus !== 1 && (ch === 33 || ch === 38)) break;
-		if (atNewLine && allowBlockStyles && (props.tagStart !== NO_RANGE$1 || props.anchorStart !== NO_RANGE$1) && (ch === 33 || ch === 38)) {
+		if (ch !== 33 && ch !== 38) break;
+		if (atNewLine && indentStatus !== 1) break;
+		if (atNewLine && allowBlockStyles && (props.tagStart !== NO_RANGE$1 || props.anchorStart !== NO_RANGE$1)) {
 			const fallbackState = snapshotState(state);
 			const flowIndent = parentIndent + 1;
 			if (readBlockMapping(state, state.position - state.lineStart, flowIndent, props) && state.events[fallbackState.eventsLength]?.type === EVENT_ID.MAPPING) {
@@ -60208,6 +63893,7 @@ function parseNode(state, parentIndent, nodeContext, allowToSeek, allowCompact, 
 			restoreState(state, fallbackState);
 		}
 		if (atNewLine && (ch === 33 && props.tagStart !== NO_RANGE$1 || ch === 38 && props.anchorStart !== NO_RANGE$1)) break;
+		const propertyState = snapshotState(state);
 		if (!readTagProperty(state, props, nodeContext === CONTEXT_FLOW_IN) && !readAnchorProperty(state, props)) break;
 		if (propertyStart === null) propertyStart = propertyState;
 		if (skipSeparationSpace(state, true)) {
@@ -60222,19 +63908,20 @@ function parseNode(state, parentIndent, nodeContext, allowToSeek, allowCompact, 
 	if (indentStatus === 1 || nodeContext === CONTEXT_BLOCK_OUT) {
 		const flowIndent = nodeContext === CONTEXT_FLOW_IN || nodeContext === CONTEXT_FLOW_OUT ? parentIndent : parentIndent + 1;
 		const blockIndent = state.position - state.lineStart;
-		if (indentStatus === 1) if (allowBlockCollections && (readBlockSequence(state, blockIndent, props) || readBlockMapping(state, blockIndent, flowIndent, props)) || readFlowCollection(state, flowIndent, props)) hasContent = true;
-		else {
-			const ch = state.input.charCodeAt(state.position);
-			if (propertyStart !== null && allowPropertyMapping && allowBlockStyles && !allowBlockCollections && ch !== 124 && ch !== 62) {
-				const fallbackState = snapshotState(state);
-				const propertyIndent = propertyStart.position - propertyStart.lineStart;
-				restoreState(state, propertyStart);
-				if (readBlockMapping(state, propertyIndent, flowIndent, emptyProperties()) && state.events[fallbackState.eventsLength]?.type === EVENT_ID.MAPPING) hasContent = true;
-				else restoreState(state, fallbackState);
+		if (indentStatus === 1) {
+			if (allowBlockCollections && (readBlockSequence(state, blockIndent, props) || readBlockMapping(state, blockIndent, flowIndent, props)) || readFlowCollection(state, flowIndent, props)) hasContent = true;
+			else {
+				const ch = state.input.charCodeAt(state.position);
+				if (propertyStart !== null && allowPropertyMapping && allowBlockStyles && !allowBlockCollections && ch !== 124 && ch !== 62) {
+					const fallbackState = snapshotState(state);
+					const propertyIndent = propertyStart.position - propertyStart.lineStart;
+					restoreState(state, propertyStart);
+					if (readBlockMapping(state, propertyIndent, flowIndent, emptyProperties()) && state.events[fallbackState.eventsLength]?.type === EVENT_ID.MAPPING) hasContent = true;
+					else restoreState(state, fallbackState);
+				}
+				if (!hasContent && (allowBlockScalars && readBlockScalar(state, flowIndent, props) || readSingleQuotedScalar(state, flowIndent, props) || readDoubleQuotedScalar(state, flowIndent, props) || readAlias(state, props) || readPlainScalar(state, flowIndent, nodeContext, props))) hasContent = true;
 			}
-			if (!hasContent && (allowBlockScalars && readBlockScalar(state, flowIndent, props) || readSingleQuotedScalar(state, flowIndent, props) || readDoubleQuotedScalar(state, flowIndent, props) || readAlias(state, props) || readPlainScalar(state, flowIndent, nodeContext, props))) hasContent = true;
-		}
-		else if (indentStatus === 0) hasContent = allowBlockCollections && readBlockSequence(state, blockIndent, props);
+		} else if (indentStatus === 0) hasContent = allowBlockCollections && readBlockSequence(state, blockIndent, props);
 	}
 	allowBlockScalars = allowBlockScalars && !hasContent;
 	if (!hasContent && (props.anchorStart !== NO_RANGE$1 || props.tagStart !== NO_RANGE$1 || allowBlockScalars)) {
@@ -60306,8 +63993,10 @@ function readDocument(state) {
 	} else if (hasDirectives) throwError(state, "directives end mark is expected");
 	const documentEventIndex = state.events.length;
 	if (!explicitStart && state.position === state.lineStart && state.input.charCodeAt(state.position) === 46 && testDocumentSeparator(state)) {
+		const markerLine = state.line;
 		state.position += 3;
 		skipSeparationSpace(state, true);
+		if (state.line === markerLine && state.position < state.length) throwError(state, "end of the stream or a document separator is expected");
 		return;
 	}
 	addDocumentEvent(state, explicitStart, false);
@@ -60403,6 +64092,7 @@ var DEFAULT_SCALAR_STYLE_RULES = {
 	doubleQuoteWhitespaceOnly,
 	applyForceQuotesOption,
 	tryLongOrMultilineAsBlock,
+	forbidRootBlockScalarWithIndentIndicator,
 	quoteInvalidPlain,
 	fallbackToDoubleQuoted
 };
@@ -60454,6 +64144,11 @@ function tryLongOrMultilineAsBlock(layout) {
 	}
 	if (shouldFold) layout.style = SCALAR_STYLE.FOLDED_BLOCK;
 	else if (multiline) layout.style = SCALAR_STYLE.LITERAL_BLOCK;
+}
+function forbidRootBlockScalarWithIndentIndicator(layout) {
+	if (layout.parent !== null) return;
+	if (layout.style !== SCALAR_STYLE.LITERAL_BLOCK && layout.style !== SCALAR_STYLE.FOLDED_BLOCK) return;
+	if (/^\n* /.test(layout.node.value)) layout.style = SCALAR_STYLE.DOUBLE_QUOTED;
 }
 function quoteInvalidPlain(layout) {
 	if (layout.style === SCALAR_STYLE.PLAIN && !hasBit(layout.allowedStylesMask, SCALAR_STYLE.PLAIN)) layout.style = _preferredQuotedStyle(layout);
