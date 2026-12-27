@@ -1,6 +1,7 @@
 import { jest } from '@jest/globals'
 import fs from 'fs'
 import {
+  getYamlValue,
   setYamlValue,
   removeApplicationFromConfig,
   updateConfigVersion
@@ -142,6 +143,65 @@ spec:
     expect(updated).toContain('image: "wgportal/wg-portal:v2.3.1"')
     expect(updated).not.toContain('v2.1.1')
     expect(updated).not.toContain('v2.3.0')
+  })
+
+  describe('getYamlValue with Helm-templated files', () => {
+    // Argo CD Application templates contain Helm placeholders like
+    // `project: {{ .Values.spec.project }}`, which are not valid raw YAML.
+    const templated = `apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: metallb
+  namespace: argocd
+spec:
+  project: {{ .Values.spec.project }}
+  source:
+    repoURL: https://metallb.github.io/metallb
+    chart: metallb
+    targetRevision: 0.16.2
+    helm:
+      values: |
+        controller:
+          image:
+            tag: "0.16.2"
+`
+
+    it('reads a scalar from a file that is not parseable as raw YAML', () => {
+      fs.writeFileSync(testFile, templated)
+      expect(getYamlValue(testFile, 'spec.source.targetRevision')).toBe(
+        '0.16.2'
+      )
+      expect(getYamlValue(testFile, 'metadata.name')).toBe('metallb')
+    })
+
+    it('throws for a templated path that does not exist', () => {
+      fs.writeFileSync(testFile, templated)
+      expect(() => getYamlValue(testFile, 'spec.source.chartVersion')).toThrow(
+        'Could not read YAML path spec.source.chartVersion'
+      )
+    })
+
+    it('still reads normal YAML through the parser path', () => {
+      const content = `spec:\n  template:\n    spec:\n      containers:\n        - image: python:3.13-alpine\n`
+      fs.writeFileSync(testFile, content)
+      expect(
+        getYamlValue(testFile, 'spec.template.spec.containers.0.image')
+      ).toBe('python:3.13-alpine')
+    })
+
+    it('updates a value inside a Helm-templated manifest', () => {
+      fs.writeFileSync(testFile, templated)
+      setYamlValue(
+        testFile,
+        'spec.source.targetRevision',
+        '0.17.0',
+        'helm',
+        false
+      )
+      const updated = fs.readFileSync(testFile, 'utf8')
+      expect(updated).toContain('targetRevision: 0.17.0')
+      expect(updated).toContain('project: {{ .Values.spec.project }}')
+    })
   })
 
   describe('removeApplicationFromConfig', () => {
