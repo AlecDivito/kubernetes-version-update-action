@@ -64406,6 +64406,107 @@ function updateConfigVersion(configFile, repo, newVersion, dryRun) {
     fs__default.writeFileSync(configFile, lines.join('\n'));
 }
 
+// Matches FROM lines with a tag, including build-stage platform flags.
+// Digest-pinned references (image@sha256:...) are matched so they can be
+// skipped, and untagged references (image, scratch) are not matched in this
+// first iteration.
+const FROM_LINE_REGEX = /^(\s*FROM\s+(?:--[\w-]+(?:=\S+)?\s+)*)([^\s@]+):([^@\s]+)(@?[^\s]*)(\s*.*)$/i;
+/** Parse all tag-bearing FROM lines from Dockerfile content. */
+function parseDockerfileFromLines(content) {
+    const refs = [];
+    const lines = content.split('\n');
+    lines.forEach((line, index) => {
+        const match = line.match(FROM_LINE_REGEX);
+        if (match) {
+            refs.push({
+                line: index + 1,
+                image: match[2],
+                tag: match[3],
+                digest: match[4],
+                originalLine: line
+            });
+        }
+    });
+    return refs;
+}
+/**
+ * Find FROM lines in a Dockerfile that reference a specific image.
+ * Throws when the file is missing or no FROM line references the image,
+ * which lets callers reuse the existing file-missing handling.
+ */
+function findDockerfileFromRefs(file, repo) {
+    if (!fs__default.existsSync(file)) {
+        throw new Error(`File not found: ${file}`);
+    }
+    const refs = parseDockerfileFromLines(fs__default.readFileSync(file, 'utf8')).filter((ref) => ref.image === repo.replace(/^docker\.io\//, ''));
+    if (!refs.length) {
+        throw new Error(`No FROM line for image ${repo} found in ${file}`);
+    }
+    return refs;
+}
+/**
+ * Build the new tag for an updated version while preserving the existing
+ * image variant suffix (e.g. `1.31.11-alpine` -> `1.32.0-alpine`).
+ * `newVersion` may be a bare version or already include the suffix.
+ */
+function buildDockerfileTag(newVersion, currentTag) {
+    const suffix = getTagSuffix(currentTag);
+    if (!suffix || newVersion.endsWith(suffix))
+        return newVersion;
+    return `${newVersion}${suffix}`;
+}
+/**
+ * Extract the variant suffix of a tag: everything from the first `-`
+ * onwards (e.g. `1.31.11-alpine` -> `-alpine`). Returns an empty string
+ * when the tag is a plain version.
+ */
+function getTagSuffix(tag) {
+    const dash = tag.indexOf('-');
+    return dash === -1 ? '' : tag.slice(dash);
+}
+/**
+ * Strip the variant suffix from a Dockerfile tag before version
+ * comparison, mirroring the `imageTagSuffix` handling for Kubernetes
+ * image values.
+ */
+function dockerfileReleaseVersion(tag, suffix) {
+    const effectiveSuffix = suffix ?? getTagSuffix(tag);
+    if (!effectiveSuffix)
+        return tag;
+    if (!tag.endsWith(effectiveSuffix)) {
+        throw new Error(`Image tag ${tag} does not end in ${effectiveSuffix}`);
+    }
+    return tag.slice(0, -effectiveSuffix.length);
+}
+/**
+ * Replace the tag on every FROM line referencing `repo` in a Dockerfile.
+ * Digest-pinned lines are skipped; a configured suffix that does not match
+ * a tag is an error, matching the kubernetes imageTagSuffix behavior.
+ */
+function setDockerfileFromTag(file, repo, newVersion, suffix, dryRun) {
+    const content = fs__default.readFileSync(file, 'utf8');
+    const refs = parseDockerfileFromLines(content).filter((ref) => ref.image === repo.replace(/^docker\.io\//, ''));
+    const lines = content.split('\n');
+    for (const ref of refs) {
+        if (ref.digest) {
+            // Digest-pinned references are out of scope for tag updates.
+            continue;
+        }
+        // Throws when a configured suffix does not match this tag, matching
+        // the kubernetes imageTagSuffix behavior.
+        dockerfileReleaseVersion(ref.tag, suffix);
+        const newTag = buildDockerfileTag(newVersion, ref.tag);
+        const match = ref.originalLine.match(FROM_LINE_REGEX);
+        log(`✍️  Update ${file} -> FROM ${repo}: ${ref.tag} -> ${newTag}`, dryRun);
+        if (dryRun)
+            continue;
+        lines[ref.line - 1] = `${match[1]}${match[2]}:${newTag}${match[5]}`;
+    }
+    if (!dryRun) {
+        fs__default.writeFileSync(file, lines.join('\n'));
+    }
+}
+
 async function run() {
     try {
         const maxReleasesInput = getInput('max_releases');
@@ -64444,6 +64545,17 @@ async function run() {
         if (config.source === 'ghcr' && config.type !== 'kubernetes') {
             throw new Error('GHCR source requires type kubernetes');
         }
+        if (config.type === 'dockerfile') {
+            if (config.source !== 'github' && config.source !== 'dockerhub') {
+                throw new Error('Dockerfile type requires a github or dockerhub source');
+            }
+            if (!config.targets.length) {
+                throw new Error('Dockerfile type requires at least one target');
+            }
+            if (config.targets.some((target) => target.releaseAsset)) {
+                throw new Error('Dockerfile targets do not support release assets');
+            }
+        }
         const releaseVersion = (tag, suffix = config.imageTagSuffix) => {
             if (!suffix)
                 return tag;
@@ -64474,7 +64586,14 @@ async function run() {
                     throw new Error('No targets defined for application');
                 if (firstTarget.releaseAsset)
                     throw new Error('First target must be the version, not a release asset');
-                currentVerRaw = getYamlValue(firstTarget.file, firstTarget.path) || '';
+                if (config.type === 'dockerfile') {
+                    const fromRefs = findDockerfileFromRefs(firstTarget.file, config.repo);
+                    currentVerRaw = dockerfileReleaseVersion(fromRefs[0].tag, config.imageTagSuffix);
+                }
+                else {
+                    currentVerRaw =
+                        getYamlValue(firstTarget.file, firstTarget.path || '') || '';
+                }
                 if (config.type === 'kubernetes' && currentVerRaw.includes(':')) {
                     currentVerRaw = releaseVersion(currentVerRaw.split('@')[0].split(':').pop(), firstTarget.imageTagSuffix ?? config.imageTagSuffix);
                 }
@@ -64595,34 +64714,61 @@ async function run() {
         else {
             let ghcrDigest;
             for (const target of config.targets.filter((item) => !item.releaseAsset)) {
-                const imageValue = getYamlValue(target.file, target.path) || '';
-                let tCurrentVerRaw = imageValue;
-                if (config.type === 'kubernetes' && tCurrentVerRaw.includes(':')) {
-                    tCurrentVerRaw = releaseVersion(tCurrentVerRaw.split('@')[0].split(':').pop(), target.imageTagSuffix ?? config.imageTagSuffix);
-                }
-                const tCurrentVerNormalized = normalizeVersion(tCurrentVerRaw);
-                if (latestVerNormalized &&
-                    tCurrentVerNormalized &&
-                    latestVerNormalized !== tCurrentVerNormalized) {
-                    const targetVersion = tCurrentVerRaw.startsWith('v') &&
-                        !latestVerNormalized.startsWith('v')
-                        ? `v${latestVerNormalized}`
-                        : latestVerNormalized;
-                    let imageTag = targetVersion +
-                        (target.imageTagSuffix ?? config.imageTagSuffix ?? '');
-                    if (imageValue.includes('@')) {
-                        if (config.source !== 'ghcr' ||
-                            !imageValue.startsWith(`ghcr.io/${config.repo}:`)) {
-                            throw new Error('Digest-pinned images require a matching GHCR source');
+                let tCurrentVerRaw;
+                if (config.type === 'dockerfile') {
+                    // A Dockerfile may pin several FROM lines at different versions,
+                    // so each FROM line is treated as its own potential update and
+                    // keeps its own current version. The file is only written once,
+                    // so at most one update entry is recorded per target file.
+                    const refs = findDockerfileFromRefs(target.file, config.repo);
+                    for (const ref of refs) {
+                        if (ref.digest)
+                            continue;
+                        const refCurrentVerRaw = dockerfileReleaseVersion(ref.tag, config.imageTagSuffix);
+                        const refCurrentVerNormalized = normalizeVersion(refCurrentVerRaw);
+                        if (latestVerNormalized &&
+                            refCurrentVerNormalized &&
+                            latestVerNormalized !== refCurrentVerNormalized) {
+                            updatesNeeded.push({
+                                target,
+                                currentVerRaw: refCurrentVerRaw,
+                                targetVersion: latestVerNormalized
+                            });
+                            break;
                         }
-                        ghcrDigest ??= await fetchGhcrDigest(config.repo, imageTag);
-                        imageTag += `@${ghcrDigest}`;
                     }
-                    updatesNeeded.push({
-                        target,
-                        currentVerRaw: tCurrentVerRaw,
-                        targetVersion: imageTag
-                    });
+                    continue;
+                }
+                else {
+                    const imageValue = getYamlValue(target.file, target.path || '') || '';
+                    tCurrentVerRaw = imageValue;
+                    if (config.type === 'kubernetes' && tCurrentVerRaw.includes(':')) {
+                        tCurrentVerRaw = releaseVersion(tCurrentVerRaw.split('@')[0].split(':').pop(), target.imageTagSuffix ?? config.imageTagSuffix);
+                    }
+                    const tCurrentVerNormalized = normalizeVersion(tCurrentVerRaw);
+                    if (latestVerNormalized &&
+                        tCurrentVerNormalized &&
+                        latestVerNormalized !== tCurrentVerNormalized) {
+                        const targetVersion = tCurrentVerRaw.startsWith('v') &&
+                            !latestVerNormalized.startsWith('v')
+                            ? `v${latestVerNormalized}`
+                            : latestVerNormalized;
+                        let imageTag = targetVersion +
+                            (target.imageTagSuffix ?? config.imageTagSuffix ?? '');
+                        if (imageValue.includes('@')) {
+                            if (config.source !== 'ghcr' ||
+                                !imageValue.startsWith(`ghcr.io/${config.repo}:`)) {
+                                throw new Error('Digest-pinned images require a matching GHCR source');
+                            }
+                            ghcrDigest ??= await fetchGhcrDigest(config.repo, imageTag);
+                            imageTag += `@${ghcrDigest}`;
+                        }
+                        updatesNeeded.push({
+                            target,
+                            currentVerRaw: tCurrentVerRaw,
+                            targetVersion: imageTag
+                        });
+                    }
                 }
             }
         }
@@ -64637,7 +64783,7 @@ async function run() {
             }
             const digests = await ghService.fetchReleaseAssetDigests(owner, repoName, latestRelease.tag_name, assetTargets.map((target) => target.releaseAsset));
             for (const target of assetTargets) {
-                const current = getYamlValue(target.file, target.path) || '';
+                const current = getYamlValue(target.file, target.path || '') || '';
                 const digest = digests.get(target.releaseAsset);
                 if (!/^[a-f0-9]{64}$/.test(current))
                     throw new Error(`Invalid current asset digest: ${target.releaseAsset}`);
@@ -64703,8 +64849,13 @@ async function run() {
                     log(`💻 git add ${config.configFile}`);
                 }
                 else if (update.target) {
-                    log(`   - ${update.target.file} -> ${update.target.path}: ${update.currentVerRaw} -> ${update.targetVersion}`);
-                    setYamlValue(update.target.file, update.target.path, update.targetVersion, config.type, true);
+                    log(`   - ${update.target.file}${config.type === 'dockerfile' ? ` -> FROM ${config.repo}` : ` -> ${update.target.path}`}: ${update.currentVerRaw} -> ${update.targetVersion}`);
+                    if (config.type === 'dockerfile') {
+                        setDockerfileFromTag(update.target.file, config.repo, update.targetVersion, update.target.imageTagSuffix ?? config.imageTagSuffix, true);
+                    }
+                    else {
+                        setYamlValue(update.target.file, update.target.path || '', update.targetVersion, config.type, true);
+                    }
                     log(`💻 git add ${update.target.file}`);
                 }
             }
@@ -64726,8 +64877,13 @@ async function run() {
                 await exec('git', ['add', config.configFile]);
             }
             else if (update.target) {
-                log(`   - ${update.target.file} -> ${update.target.path}: ${update.currentVerRaw} -> ${update.targetVersion}`);
-                setYamlValue(update.target.file, update.target.path, update.targetVersion, config.type, false);
+                log(`   - ${update.target.file}${config.type === 'dockerfile' ? ` -> FROM ${config.repo}` : ` -> ${update.target.path}`}: ${update.currentVerRaw} -> ${update.targetVersion}`);
+                if (config.type === 'dockerfile') {
+                    setDockerfileFromTag(update.target.file, config.repo, update.targetVersion, update.target.imageTagSuffix ?? config.imageTagSuffix, false);
+                }
+                else {
+                    setYamlValue(update.target.file, update.target.path || '', update.targetVersion, config.type, false);
+                }
                 await exec('git', ['add', update.target.file]);
             }
         }

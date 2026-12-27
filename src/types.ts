@@ -1,13 +1,13 @@
 export interface Target {
   file: string
-  path: string
+  path?: string
   imageTagSuffix?: string
   releaseAsset?: string
 }
 
 export interface AppConfig {
   repo: string
-  type: 'kubernetes' | 'helm' | 'manual'
+  type: 'kubernetes' | 'helm' | 'manual' | 'dockerfile'
   source: 'github' | 'dockerhub' | 'ghcr'
   targets: Target[]
   version?: string

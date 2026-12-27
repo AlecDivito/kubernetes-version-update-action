@@ -40,6 +40,11 @@ const mockGithub = {
   }
 }
 
+// Mock for the https module used by DockerHubService.
+import { EventEmitter } from 'events'
+const mockHttpsGet = jest.fn()
+const mockHttps = { get: (...args: unknown[]) => mockHttpsGet(...args) }
+
 const mockOpenAICreate = jest.fn()
 const mockOpenAI = jest.fn().mockImplementation(() => ({
   chat: {
@@ -54,6 +59,7 @@ jest.unstable_mockModule('@actions/core', () => mockCore)
 jest.unstable_mockModule('@actions/exec', () => mockExec)
 jest.unstable_mockModule('@actions/github', () => mockGithub)
 jest.unstable_mockModule('openai', () => ({ OpenAI: mockOpenAI }))
+jest.unstable_mockModule('https', () => ({ default: mockHttps, ...mockHttps }))
 
 // Import run after mocks are set
 const { run } = await import('../src/main.js')
@@ -584,6 +590,91 @@ describe('End-to-End Version Update Action', () => {
     const updatedConfig = fs.readFileSync(configPath, 'utf8')
     expect(updatedConfig).toContain('version: 1.1.0')
     if (fs.existsSync(configPath)) fs.unlinkSync(configPath)
+  })
+
+  it('updates FROM tags in a Dockerfile and preserves the variant suffix', async () => {
+    const originalInput = mockCore.getInput.getMockImplementation()!
+    ;(mockCore.getInput as jest.Mock).mockImplementation((name: unknown) => {
+      if (name === 'type') return 'dockerfile'
+      if (name === 'repo') return 'nginx/nginx-unprivileged'
+      if (name === 'openai_api_key') return ''
+      if (name === 'targets')
+        return JSON.stringify([{ file: testManifestPath, path: '' }])
+      return originalInput(name)
+    })
+    fs.writeFileSync(
+      testManifestPath,
+      [
+        'FROM nginx/nginx-unprivileged:1.31.11-alpine AS base',
+        'FROM alpine:3.22',
+        'FROM nginx/nginx-unprivileged:1.31.11-alpine'
+      ].join('\n')
+    )
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const octokit = mockGithub.getOctokit('fake-token') as any
+    octokit.rest.repos.listReleases.mockResolvedValue({
+      data: [
+        { tag_name: '1.31.12', published_at: '2026-01-02' },
+        { tag_name: '1.31.11', published_at: '2026-01-01' }
+      ]
+    })
+    await run()
+    expect(mockCore.setFailed).not.toHaveBeenCalled()
+    const updated = fs.readFileSync(testManifestPath, 'utf8')
+    expect(updated).toContain(
+      'FROM nginx/nginx-unprivileged:1.31.12-alpine AS base'
+    )
+    expect(updated.split('\n')[2]).toBe(
+      'FROM nginx/nginx-unprivileged:1.31.12-alpine'
+    )
+    // Unrelated FROM lines are untouched
+    expect(updated).toContain('FROM alpine:3.22')
+    expect(mockExec.exec).toHaveBeenCalledWith('git', ['add', testManifestPath])
+    expect(octokit.rest.pulls.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: 'chore: update nginx-unprivileged from 1.31.11-alpine to 1.31.12'
+      })
+    )
+  })
+
+  it('skips Dockerfile updates when all FROM tags are current', async () => {
+    const originalInput = mockCore.getInput.getMockImplementation()!
+    ;(mockCore.getInput as jest.Mock).mockImplementation((name: unknown) => {
+      if (name === 'type') return 'dockerfile'
+      if (name === 'source') return 'dockerhub'
+      if (name === 'repo') return 'alpine'
+      if (name === 'openai_api_key') return ''
+      if (name === 'targets')
+        return JSON.stringify([{ file: testManifestPath, path: '' }])
+      return originalInput(name)
+    })
+    fs.writeFileSync(testManifestPath, 'FROM alpine:3.22\n')
+    // Mock the Docker Hub API used by DockerHubService (https.get).
+    mockHttpsGet.mockImplementation(
+      (_url: unknown, _options: unknown, callback: (res: unknown) => void) => {
+        const res = new EventEmitter()
+        res.statusCode = 200
+        setTimeout(() => {
+          callback(res)
+          res.emit(
+            'data',
+            JSON.stringify({
+              results: [{ name: '3.22', last_updated: '2026-01-01T00:00:00Z' }]
+            })
+          )
+          res.emit('end')
+        }, 0)
+        return new EventEmitter()
+      }
+    )
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    await (run as any)()
+    expect(mockCore.setFailed).not.toHaveBeenCalled()
+    expect(fs.readFileSync(testManifestPath, 'utf8')).toBe('FROM alpine:3.22\n')
+    expect(mockExec.exec).not.toHaveBeenCalledWith(
+      'git',
+      expect.arrayContaining(['commit'])
+    )
   })
 
   it('removes application if target file is missing', async () => {

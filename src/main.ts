@@ -11,6 +11,11 @@ import {
   updateConfigVersion
 } from './file-updater.js'
 import {
+  findDockerfileFromRefs,
+  setDockerfileFromTag,
+  dockerfileReleaseVersion
+} from './dockerfile.js'
+import {
   log,
   normalizeVersion,
   compareVersions,
@@ -29,7 +34,8 @@ export async function run(): Promise<void> {
     const targetsInput = core.getInput('targets')
     const config: AppConfig = {
       repo: core.getInput('repo', { required: true }),
-      type: core.getInput('type') as 'kubernetes' | 'helm' | 'manual',
+      type: core.getInput('type') as
+        'kubernetes' | 'helm' | 'manual' | 'dockerfile',
       source: core.getInput('source') as 'github' | 'dockerhub' | 'ghcr',
       targets: targetsInput ? JSON.parse(targetsInput) : [],
       version: core.getInput('version'),
@@ -65,6 +71,17 @@ export async function run(): Promise<void> {
     }
     if (config.source === 'ghcr' && config.type !== 'kubernetes') {
       throw new Error('GHCR source requires type kubernetes')
+    }
+    if (config.type === 'dockerfile') {
+      if (config.source !== 'github' && config.source !== 'dockerhub') {
+        throw new Error('Dockerfile type requires a github or dockerhub source')
+      }
+      if (!config.targets.length) {
+        throw new Error('Dockerfile type requires at least one target')
+      }
+      if (config.targets.some((target) => target.releaseAsset)) {
+        throw new Error('Dockerfile targets do not support release assets')
+      }
     }
     const releaseVersion = (
       tag: string,
@@ -105,7 +122,16 @@ export async function run(): Promise<void> {
           throw new Error(
             'First target must be the version, not a release asset'
           )
-        currentVerRaw = getYamlValue(firstTarget.file, firstTarget.path) || ''
+        if (config.type === 'dockerfile') {
+          const fromRefs = findDockerfileFromRefs(firstTarget.file, config.repo)
+          currentVerRaw = dockerfileReleaseVersion(
+            fromRefs[0].tag,
+            config.imageTagSuffix
+          )
+        } else {
+          currentVerRaw =
+            getYamlValue(firstTarget.file, firstTarget.path || '') || ''
+        }
         if (config.type === 'kubernetes' && currentVerRaw.includes(':')) {
           currentVerRaw = releaseVersion(
             currentVerRaw.split('@')[0].split(':').pop()!,
@@ -289,47 +315,77 @@ export async function run(): Promise<void> {
       for (const target of config.targets.filter(
         (item) => !item.releaseAsset
       )) {
-        const imageValue = getYamlValue(target.file, target.path) || ''
-        let tCurrentVerRaw = imageValue
-        if (config.type === 'kubernetes' && tCurrentVerRaw.includes(':')) {
-          tCurrentVerRaw = releaseVersion(
-            tCurrentVerRaw.split('@')[0].split(':').pop()!,
-            target.imageTagSuffix ?? config.imageTagSuffix
-          )
-        }
-
-        const tCurrentVerNormalized = normalizeVersion(tCurrentVerRaw)
-        if (
-          latestVerNormalized &&
-          tCurrentVerNormalized &&
-          latestVerNormalized !== tCurrentVerNormalized
-        ) {
-          const targetVersion =
-            tCurrentVerRaw.startsWith('v') &&
-            !latestVerNormalized.startsWith('v')
-              ? `v${latestVerNormalized}`
-              : latestVerNormalized
-
-          let imageTag =
-            targetVersion +
-            (target.imageTagSuffix ?? config.imageTagSuffix ?? '')
-          if (imageValue.includes('@')) {
+        let tCurrentVerRaw: string
+        if (config.type === 'dockerfile') {
+          // A Dockerfile may pin several FROM lines at different versions,
+          // so each FROM line is treated as its own potential update and
+          // keeps its own current version. The file is only written once,
+          // so at most one update entry is recorded per target file.
+          const refs = findDockerfileFromRefs(target.file, config.repo)
+          for (const ref of refs) {
+            if (ref.digest) continue
+            const refCurrentVerRaw = dockerfileReleaseVersion(
+              ref.tag,
+              config.imageTagSuffix
+            )
+            const refCurrentVerNormalized = normalizeVersion(refCurrentVerRaw)
             if (
-              config.source !== 'ghcr' ||
-              !imageValue.startsWith(`ghcr.io/${config.repo}:`)
+              latestVerNormalized &&
+              refCurrentVerNormalized &&
+              latestVerNormalized !== refCurrentVerNormalized
             ) {
-              throw new Error(
-                'Digest-pinned images require a matching GHCR source'
-              )
+              updatesNeeded.push({
+                target,
+                currentVerRaw: refCurrentVerRaw,
+                targetVersion: latestVerNormalized
+              })
+              break
             }
-            ghcrDigest ??= await fetchGhcrDigest(config.repo, imageTag)
-            imageTag += `@${ghcrDigest}`
           }
-          updatesNeeded.push({
-            target,
-            currentVerRaw: tCurrentVerRaw,
-            targetVersion: imageTag
-          })
+          continue
+        } else {
+          const imageValue = getYamlValue(target.file, target.path || '') || ''
+          tCurrentVerRaw = imageValue
+          if (config.type === 'kubernetes' && tCurrentVerRaw.includes(':')) {
+            tCurrentVerRaw = releaseVersion(
+              tCurrentVerRaw.split('@')[0].split(':').pop()!,
+              target.imageTagSuffix ?? config.imageTagSuffix
+            )
+          }
+
+          const tCurrentVerNormalized = normalizeVersion(tCurrentVerRaw)
+          if (
+            latestVerNormalized &&
+            tCurrentVerNormalized &&
+            latestVerNormalized !== tCurrentVerNormalized
+          ) {
+            const targetVersion =
+              tCurrentVerRaw.startsWith('v') &&
+              !latestVerNormalized.startsWith('v')
+                ? `v${latestVerNormalized}`
+                : latestVerNormalized
+
+            let imageTag =
+              targetVersion +
+              (target.imageTagSuffix ?? config.imageTagSuffix ?? '')
+            if (imageValue.includes('@')) {
+              if (
+                config.source !== 'ghcr' ||
+                !imageValue.startsWith(`ghcr.io/${config.repo}:`)
+              ) {
+                throw new Error(
+                  'Digest-pinned images require a matching GHCR source'
+                )
+              }
+              ghcrDigest ??= await fetchGhcrDigest(config.repo, imageTag)
+              imageTag += `@${ghcrDigest}`
+            }
+            updatesNeeded.push({
+              target,
+              currentVerRaw: tCurrentVerRaw,
+              targetVersion: imageTag
+            })
+          }
         }
       }
     }
@@ -354,7 +410,7 @@ export async function run(): Promise<void> {
         assetTargets.map((target) => target.releaseAsset!)
       )
       for (const target of assetTargets) {
-        const current = getYamlValue(target.file, target.path) || ''
+        const current = getYamlValue(target.file, target.path || '') || ''
         const digest = digests.get(target.releaseAsset!)!
         if (!/^[a-f0-9]{64}$/.test(current))
           throw new Error(
@@ -465,15 +521,25 @@ export async function run(): Promise<void> {
           log(`💻 git add ${config.configFile}`)
         } else if (update.target) {
           log(
-            `   - ${update.target.file} -> ${update.target.path}: ${update.currentVerRaw} -> ${update.targetVersion}`
+            `   - ${update.target.file}${config.type === 'dockerfile' ? ` -> FROM ${config.repo}` : ` -> ${update.target.path}`}: ${update.currentVerRaw} -> ${update.targetVersion}`
           )
-          setYamlValue(
-            update.target.file,
-            update.target.path,
-            update.targetVersion,
-            config.type as 'kubernetes' | 'helm',
-            true
-          )
+          if (config.type === 'dockerfile') {
+            setDockerfileFromTag(
+              update.target.file,
+              config.repo,
+              update.targetVersion,
+              update.target.imageTagSuffix ?? config.imageTagSuffix,
+              true
+            )
+          } else {
+            setYamlValue(
+              update.target.file,
+              update.target.path || '',
+              update.targetVersion,
+              config.type as 'kubernetes' | 'helm',
+              true
+            )
+          }
           log(`💻 git add ${update.target.file}`)
         }
       }
@@ -504,15 +570,25 @@ export async function run(): Promise<void> {
         await exec.exec('git', ['add', config.configFile])
       } else if (update.target) {
         log(
-          `   - ${update.target.file} -> ${update.target.path}: ${update.currentVerRaw} -> ${update.targetVersion}`
+          `   - ${update.target.file}${config.type === 'dockerfile' ? ` -> FROM ${config.repo}` : ` -> ${update.target.path}`}: ${update.currentVerRaw} -> ${update.targetVersion}`
         )
-        setYamlValue(
-          update.target.file,
-          update.target.path,
-          update.targetVersion,
-          config.type as 'kubernetes' | 'helm',
-          false
-        )
+        if (config.type === 'dockerfile') {
+          setDockerfileFromTag(
+            update.target.file,
+            config.repo,
+            update.targetVersion,
+            update.target.imageTagSuffix ?? config.imageTagSuffix,
+            false
+          )
+        } else {
+          setYamlValue(
+            update.target.file,
+            update.target.path || '',
+            update.targetVersion,
+            config.type as 'kubernetes' | 'helm',
+            false
+          )
+        }
         await exec.exec('git', ['add', update.target.file])
       }
     }
