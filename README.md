@@ -2,9 +2,10 @@
 
 ![Code coverage](./badges/coverage.svg)
 
-Updates application versions in YAML files (Kubernetes manifests or Helm charts)
-and opens Pull Requests with an optional AI-powered risk assessment. One
-application per invocation. No cluster access required.
+Updates application versions in YAML files (Kubernetes manifests or Helm
+charts) and image tags pinned in Dockerfiles, and opens Pull Requests with an
+optional AI-powered risk assessment. One application per invocation. No cluster
+access required.
 
 Blog post:
 [Keeping my Homelab up to date without losing my mind](https://alecdivito.com/keeping-my-homelab-up-to-date-without-losing-my-mind/).
@@ -18,9 +19,9 @@ Requires `contents: write` and `pull-requests: write` on `GITHUB_TOKEN` unless
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ---------------------------------------------- |
 | `github_token`           | GitHub token for API requests and Git operations.                                                                                                        | Yes      | `${{ github.token }}`                          |
 | `repo`                   | Upstream repository or image name (e.g. `owner/repo`).                                                                                                   | Yes      | -                                              |
-| `type`                   | `kubernetes` (image tag), `helm` (chart revision), or `manual` (config only).                                                                            | Yes      | `kubernetes`                                   |
+| `type`                   | `kubernetes` (image tag), `helm` (chart revision), `dockerfile` (image tags in `FROM` lines), or `manual` (config only).                                 | Yes      | `kubernetes`                                   |
 | `source`                 | Version source: `github`, `dockerhub`, or public `ghcr`.                                                                                                 | No       | `github`                                       |
-| `targets`                | JSON array of `{ "file", "path" }` to update (not used for `manual`). Each Kubernetes target may set `imageTagSuffix` to preserve its own image variant. | No       | -                                              |
+| `targets`                | JSON array of `{ "file", "path" }` to update (not used for `manual` or `dockerfile`). Each Kubernetes or Dockerfile target may set `imageTagSuffix` to preserve its own image variant. | No       | -                                              |
 | `version`                | Current version (required for `manual`).                                                                                                                 | No       | -                                              |
 | `description`            | Upgrade context for AI analysis and manual PR bodies.                                                                                                    | No       | -                                              |
 | `release_filter`         | Substring filter when a repository publishes many releases.                                                                                              | No       | -                                              |
@@ -47,6 +48,37 @@ digest-pinned GHCR image matching `repo`, the updater resolves the new tag's
 manifest digest and updates the tag and digest together. Manifest-list digests
 preserve multi-platform image selection. Non-GHCR digest-pinned images are not
 automatically updated.
+
+## Dockerfile targets
+
+For image tags pinned in a `Dockerfile`, set `type: dockerfile` and one target
+per Dockerfile (only `file` is used; `path` is not needed). The action finds
+`FROM <image>:<tag>` lines referencing `repo` and bumps the tag to the latest
+allowed version, preserving image variants (e.g.
+`nginx/nginx-unprivileged:1.31.11-alpine` → `1.31.12-alpine`). The variant is
+inferred from the first `-` in the current tag; set the global
+`image_tag_suffix` input or a per-target `imageTagSuffix` to enforce a specific
+variant.
+
+```yaml
+applications:
+  - repo: 'nginx/nginx-unprivileged'
+    type: 'dockerfile'
+    targets:
+      - file: 'services/web/Dockerfile'
+
+  - repo: 'busybox'
+    source: 'dockerhub'
+    type: 'dockerfile'
+    targets:
+      - file: 'services/sidecar/Dockerfile'
+```
+
+Version sources are GitHub Releases (`source: github`, the default) and Docker
+Hub tag listings (`source: dockerhub`). Version lag, prerelease filtering,
+`release_filter`, AI risk-assessment PR summaries, and stale-PR closing all
+work the same as for other target types. Digest-pinned `FROM image@sha256:...`
+lines are left untouched.
 
 ## How I use it
 

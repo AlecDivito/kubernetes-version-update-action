@@ -19,7 +19,7 @@ inputs:
       owner/repo).
     required: true
   type:
-    description: Type of update (kubernetes, helm, or manual).
+    description: Type of update (kubernetes, helm, dockerfile, or manual).
     required: true
     default: kubernetes
   source:
@@ -29,7 +29,8 @@ inputs:
   targets:
     description:
       'JSON array of target files and paths to update (e.g., ''[{"file":
-      "deploy.yaml", "path": "image"}]'').'
+      "deploy.yaml", "path": "image"}]''). For dockerfile targets, only "file"
+      is used (e.g., ''[{"file": "Dockerfile"}]'').'
     required: false
     type: string
   version:
@@ -41,7 +42,9 @@ inputs:
     required: false
     type: string
   image_tag_suffix:
-    description: Suffix to preserve on Kubernetes image tags, such as -alpine.
+    description:
+      Suffix to preserve on Kubernetes image tags or Dockerfile FROM tags,
+      such as -alpine.
     required: false
   version_major:
     description: Restrict GHCR updates to this numeric major version.
