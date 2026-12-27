@@ -5,3 +5,7 @@ quiet: true
 skip-path:
   - coverage
   - node_modules
+  # The dockerfile parser matches Dockerfile syntax inside these files,
+  # so checkov's Dockerfile checks fail on false positives.
+  - src/dockerfile.ts
+  - __tests__/dockerfile.test.ts
