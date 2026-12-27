@@ -64243,26 +64243,112 @@ function updateLineValue(line, key, replaceVal) {
     }
     return `${match[1]}${replaceVal}${match[3]}`;
 }
+/**
+ * Line-based fallback for files that are valid at render time but not as raw
+ * YAML (e.g. Argo CD Application templates containing Helm placeholders such
+ * as `project: {{ .Values.spec.project }}`, which js-yaml parses as a flow
+ * mapping). Walks the requested path with the same key/indent semantics as
+ * findLineIndexForYamlPath and returns the raw scalar on the final line.
+ */
+function getYamlValueFromLines(content, path, file) {
+    const segments = path.split('.');
+    const lines = content.split('\n');
+    const valueMatches = [];
+    function findSegment(startLine, segIndex, parentIndent) {
+        if (segIndex >= segments.length)
+            return;
+        const segment = segments[segIndex];
+        const isLast = segIndex === segments.length - 1;
+        if (/^\d+$/.test(segment)) {
+            const targetIndex = parseInt(segment, 10);
+            let listIndex = 0;
+            let itemIndent;
+            for (let i = startLine; i < lines.length; i++) {
+                const line = lines[i];
+                if (!line.trim())
+                    continue;
+                const indent = getLineIndent(line);
+                if (listIndex > 0 &&
+                    (indent < parentIndent ||
+                        (indent === parentIndent && !line.match(/^\s*-\s+/))))
+                    break;
+                if (!line.match(/^\s*-\s+/))
+                    continue;
+                if (itemIndent === undefined)
+                    itemIndent = indent;
+                if (indent !== itemIndent)
+                    continue;
+                if (listIndex === targetIndex) {
+                    if (isLast) {
+                        const valueMatch = line.match(/^\s*-\s+(.+?)\s*$/);
+                        if (valueMatch)
+                            valueMatches.push(valueMatch[1]);
+                        return;
+                    }
+                    const nextSegment = segments[segIndex + 1];
+                    const inlineKeyMatch = line.match(/^\s*-\s+(\w+):/);
+                    if (inlineKeyMatch?.[1] === nextSegment) {
+                        findSegment(i + 1, segIndex + 2, indent);
+                    }
+                    else {
+                        findSegment(i + 1, segIndex + 1, indent);
+                    }
+                    return;
+                }
+                listIndex++;
+            }
+            return;
+        }
+        for (let i = startLine; i < lines.length; i++) {
+            const line = lines[i];
+            if (!line.trim())
+                continue;
+            const indent = getLineIndent(line);
+            if (indent <= parentIndent && i > startLine)
+                break;
+            const keyMatch = line.match(/^(\s*)(?:-\s+)?([\w-]+):/);
+            if (!keyMatch || keyMatch[2] !== segment)
+                continue;
+            if (isLast) {
+                const valueMatch = line.match(/^\s*(?:-\s+)?[\w-]+:\s*(.*?)\s*$/);
+                if (valueMatch)
+                    valueMatches.push(valueMatch[1]);
+                return;
+            }
+            findSegment(i + 1, segIndex + 1, indent);
+        }
+    }
+    findSegment(0, 0, -1);
+    if (valueMatches.length > 1)
+        throw new Error(`Ambiguous YAML path: ${path}`);
+    const value = valueMatches.length ? valueMatches[0] : null;
+    if (value === null) {
+        throw new Error(`Could not read YAML path ${path} in ${file}`);
+    }
+    return value;
+}
 function getYamlValue(file, path) {
     if (!fs__default.existsSync(file)) {
         throw new Error(`File not found: ${file}`);
     }
     const content = fs__default.readFileSync(file, 'utf8');
+    let values;
     try {
-        const values = loadAll(content)
-            .map((data) => path.split('.').reduce((o, k) => {
+        values = loadAll(content).map((data) => path.split('.').reduce((o, k) => {
             if (o && typeof o === 'object' && k in o)
                 return o[k];
             return undefined;
-        }, data))
-            .filter((value) => value !== undefined);
-        if (values.length > 1)
-            throw new Error(`Ambiguous YAML path: ${path}`);
-        return values.length ? String(values[0]) : null;
+        }, data));
     }
     catch {
-        throw new Error(`Could not read YAML path ${path} in ${file}`);
+        // The file is not parseable as raw YAML (e.g. Helm-templated manifests).
+        // Fall back to a line-based lookup so templated files can still be read.
+        return getYamlValueFromLines(content, path, file);
     }
+    const defined = values.filter((value) => value !== undefined);
+    if (defined.length > 1)
+        throw new Error(`Ambiguous YAML path: ${path}`);
+    return defined.length ? String(defined[0]) : null;
 }
 function setYamlValue(file, path, newValue, type, dryRun) {
     const content = fs__default.readFileSync(file, 'utf8');
